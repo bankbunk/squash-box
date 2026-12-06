@@ -1,0 +1,333 @@
+import {
+  FileVideo,
+  FolderPlus,
+  Pause,
+  Play,
+  ShieldCheck,
+  SkipForward,
+  Square,
+  Upload,
+} from 'lucide-react';
+import { describePipeline, formatBytes, formatDuration, formatEta } from '../lib/format';
+import type { ActiveWorkerState, AppSettings, QueueSnapshot } from '../types';
+
+interface ActiveStageProps {
+  queue: QueueSnapshot;
+  settings: AppSettings;
+  ffmpegAvailable: boolean;
+  onAddFiles: () => void;
+  onAddFolder: () => void;
+  onStart: () => void;
+  onPauseAll: () => void;
+  onResumeAll: () => void;
+  onStopAll: () => void;
+  onToggleWorkerPause: (workerId: number) => void;
+  onSkipWorker: (workerId: number) => void;
+}
+
+function WorkerCard({
+  worker,
+  multi,
+  onTogglePause,
+  onSkip,
+  onStop,
+}: {
+  worker: ActiveWorkerState;
+  multi: boolean;
+  onTogglePause: () => void;
+  onSkip: () => void;
+  onStop?: () => void;
+}) {
+  const isVerifying = worker.stage === 'verifying';
+  const isProbing = worker.stage === 'probing';
+  const cls = worker.paused
+    ? 'worker-card paused'
+    : isVerifying
+      ? 'worker-card verifying'
+      : 'worker-card';
+
+  const fillCls = worker.paused
+    ? 'bar-fill amber'
+    : isVerifying
+      ? 'bar-fill green'
+      : 'bar-fill';
+
+  const stageLabel = worker.paused
+    ? 'Paused'
+    : isVerifying
+      ? 'Verifying playability'
+      : isProbing
+        ? 'Inspecting'
+        : 'Encoding';
+
+  const dotCls = worker.paused
+    ? 'dot warn'
+    : isVerifying
+      ? 'dot ok'
+      : 'dot live';
+
+  const estSavingPct =
+    worker.estFinalBytes != null && worker.inputSizeBytes > 0
+      ? Math.round(((worker.inputSizeBytes - worker.estFinalBytes) / worker.inputSizeBytes) * 100)
+      : null;
+
+  return (
+    <div className={cls}>
+      <div className="worker-head">
+        <div className="worker-title-wrap">
+          <div className="row" style={{ gap: 7, minWidth: 0 }}>
+            <span className={dotCls} />
+            <span className="worker-name" title={worker.fileName}>
+              {worker.fileName}
+            </span>
+          </div>
+          <div className="worker-route">
+            <span>{stageLabel}</span>
+            <span>·</span>
+            <span>
+              {worker.sourceSummary} → {worker.targetSummary}
+            </span>
+          </div>
+        </div>
+
+        <div className="worker-controls">
+          <button
+            type="button"
+            className={`btn btn-xs ${worker.paused ? 'btn-primary' : ''}`}
+            onClick={onTogglePause}
+            title={worker.paused ? 'Resume encoding' : 'Pause encoding (0% CPU)'}
+          >
+            {worker.paused ? <Play size={11} /> : <Pause size={11} />}
+            {!multi && <span>{worker.paused ? 'Resume' : 'Pause'}</span>}
+          </button>
+          <button
+            type="button"
+            className="btn btn-xs"
+            onClick={onSkip}
+            title="Skip this video and move to next"
+          >
+            <SkipForward size={11} />
+            {!multi && <span>Skip</span>}
+          </button>
+          {onStop && (
+            <button
+              type="button"
+              className="btn btn-xs btn-danger"
+              onClick={onStop}
+              title="Stop queue"
+            >
+              <Square size={10} />
+              <span>Stop</span>
+            </button>
+          )}
+        </div>
+      </div>
+
+      <div className="progress-row">
+        <div className="bar-track" role="progressbar" aria-valuenow={Math.round(worker.progressPct)} aria-valuemin={0} aria-valuemax={100}>
+          <div className={fillCls} style={{ width: `${Math.min(100, Math.max(0, worker.progressPct))}%` }} />
+        </div>
+        <span className="pct-big tabular">{worker.progressPct.toFixed(1)}%</span>
+      </div>
+
+      <div className="telemetry-grid">
+        <div className="tel-cell">
+          <span className="tel-k">Speed</span>
+          <span className="tel-v">
+            {worker.paused
+              ? '0.00×'
+              : worker.speed > 0
+                ? `${worker.speed.toFixed(2)}× · ${worker.fps.toFixed(0)}fps`
+                : '—'}
+          </span>
+        </div>
+
+        <div className="tel-cell">
+          <span className="tel-k">Projected</span>
+          <span className={`tel-v ${estSavingPct != null && estSavingPct > 0 ? 'green' : ''}`}>
+            {worker.estFinalBytes != null
+              ? `~${formatBytes(worker.estFinalBytes)}${estSavingPct != null && estSavingPct > 0 ? ` (−${estSavingPct}%)` : ''}`
+              : formatBytes(worker.inputSizeBytes)}
+          </span>
+        </div>
+
+        <div className="tel-cell">
+          <span className="tel-k">ETA</span>
+          <span className="tel-v">{worker.paused ? 'Paused' : formatEta(worker.etaSec)}</span>
+        </div>
+
+        {!multi && (
+          <>
+            <div className="tel-cell">
+              <span className="tel-k">Position</span>
+              <span className="tel-v">
+                {formatDuration(worker.outTimeSec)} / {formatDuration(worker.totalDurationSec)}
+              </span>
+            </div>
+            <div className="tel-cell">
+              <span className="tel-k">Elapsed</span>
+              <span className="tel-v">{formatEta(worker.elapsedSec)}</span>
+            </div>
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
+
+export function ActiveStage({
+  queue,
+  settings,
+  ffmpegAvailable,
+  onAddFiles,
+  onAddFolder,
+  onStart,
+  onPauseAll,
+  onResumeAll,
+  onStopAll,
+  onToggleWorkerPause,
+  onSkipWorker,
+}: ActiveStageProps) {
+  const pipeline = describePipeline(
+    settings.config.videoCodec,
+    settings.config.crf,
+    settings.config.encoderPreset,
+    settings.config.maxResolution,
+    settings.config.maxFps,
+    settings.config.fpsMode,
+    settings.config.audioCodec,
+    settings.config.container,
+  );
+
+  // State A: Active encoding
+  if (queue.running && queue.workers.length > 0) {
+    const multi = queue.workers.length > 1;
+    const finishedCount = queue.doneCount + queue.skippedCount + queue.errorCount;
+
+    return (
+      <section className="active-stage" aria-label="Active compression progress">
+        <div className={`workers-grid ${multi ? 'multi' : ''}`}>
+          {queue.workers.map((w) => (
+            <WorkerCard
+              key={w.workerId}
+              worker={w}
+              multi={multi}
+              onTogglePause={() => onToggleWorkerPause(w.workerId)}
+              onSkip={() => onSkipWorker(w.workerId)}
+              onStop={!multi ? onStopAll : undefined}
+            />
+          ))}
+        </div>
+
+        {(queue.totalCount > 1 || multi) && (
+          <div className="batch-strip">
+            <div className="batch-left">
+              <div className="batch-meta">
+                <span>
+                  Batch {finishedCount} / {queue.totalCount} processed · {queue.overallPct.toFixed(1)}%
+                  {queue.totalSavedBytes > 0 ? ` · Saved ${formatBytes(queue.totalSavedBytes)}` : ''}
+                </span>
+                <span>
+                  {queue.paused
+                    ? 'Batch paused'
+                    : queue.batchEtaSec
+                      ? `Total ETA ~${formatEta(queue.batchEtaSec)}`
+                      : ''}
+                </span>
+              </div>
+              <div className="bar-track thin">
+                <div
+                  className={`bar-fill ${queue.paused ? 'amber' : 'green'}`}
+                  style={{ width: `${Math.min(100, Math.max(0, queue.overallPct))}%` }}
+                />
+              </div>
+            </div>
+
+            {multi && (
+              <div className="batch-actions">
+                <button
+                  type="button"
+                  className={`btn btn-xs ${queue.paused ? 'btn-primary' : ''}`}
+                  onClick={queue.paused ? onResumeAll : onPauseAll}
+                >
+                  {queue.paused ? <Play size={11} /> : <Pause size={11} />}
+                  <span>{queue.paused ? 'Resume All' : 'Pause All'}</span>
+                </button>
+                <button type="button" className="btn btn-xs btn-danger" onClick={onStopAll}>
+                  <Square size={10} />
+                  <span>Stop All</span>
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+      </section>
+    );
+  }
+
+  // State B: Empty queue — full Drop Hero
+  if (queue.totalCount === 0) {
+    return (
+      <section className="drop-hero" aria-label="Drop videos or folders">
+        <div className="drop-emblem" aria-hidden="true">
+          <Upload size={22} />
+        </div>
+        <h2 className="drop-title">Drop videos or folders anywhere</h2>
+        <p className="drop-sub">
+          Offline SVT-AV1-Essential 10-bit compression with automatic hardware tuning and 6-step playability verification.
+        </p>
+        <div className="drop-actions">
+          <button type="button" className="btn btn-primary" onClick={onAddFiles}>
+            <FileVideo size={14} />
+            <span>Add Videos</span>
+          </button>
+          <button type="button" className="btn" onClick={onAddFolder}>
+            <FolderPlus size={14} />
+            <span>Add Folder</span>
+          </button>
+        </div>
+        <div className="pipeline-pill">
+          <ShieldCheck size={13} color="#34d399" />
+          <span>{pipeline}</span>
+        </div>
+      </section>
+    );
+  }
+
+  // State C: Queued / Finished idle banner
+  return (
+    <section className="ready-stage" aria-label="Queue summary">
+      <div className="ready-info">
+        <span className="ready-title">
+          {queue.queuedCount > 0
+            ? `${queue.queuedCount} video${queue.queuedCount > 1 ? 's' : ''} ready to compress`
+            : `All ${queue.doneCount} video${queue.doneCount === 1 ? '' : 's'} finished`}
+          {queue.totalSavedBytes > 0 && ` · Saved ${formatBytes(queue.totalSavedBytes)}`}
+        </span>
+        <span className="ready-meta">
+          {pipeline} · {queue.effectiveConcurrency} worker{queue.effectiveConcurrency > 1 ? 's' : ''}
+        </span>
+      </div>
+
+      <div className="ready-actions">
+        <button type="button" className="btn btn-sm" onClick={onAddFiles}>
+          <FileVideo size={13} />
+          <span>Add Videos</span>
+        </button>
+        <button type="button" className="btn btn-sm" onClick={onAddFolder}>
+          <FolderPlus size={13} />
+          <span>Folder</span>
+        </button>
+        <button
+          type="button"
+          className="btn btn-primary"
+          disabled={queue.queuedCount === 0 || !ffmpegAvailable}
+          onClick={onStart}
+        >
+          <Play size={13} />
+          <span>Start Compression</span>
+        </button>
+      </div>
+    </section>
+  );
+}

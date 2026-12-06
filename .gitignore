@@ -1,0 +1,24 @@
+# Dependencies & build output
+node_modules/
+dist/
+*.tsbuildinfo
+
+# Rust / Cargo
+target/
+src-tauri/target/
+updater/target/
+
+# Local portable runtime & user files
+bin/
+settings.json
+queue.json
+version.txt
+_update_staging/
+*.squash.tmp.*
+*.old
+
+# Secrets & OS junk
+.env
+.env.*
+.DS_Store
+Thumbs.db

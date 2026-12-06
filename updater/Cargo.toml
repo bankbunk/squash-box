@@ -1,0 +1,25 @@
+[package]
+name = "squash-box-updater"
+version = "1.0.0"
+description = "Standalone in-place updater for Squash Box"
+authors = ["bankbunk"]
+edition = "2021"
+
+[[bin]]
+name = "SquashBox-Updater"
+path = "src/main.rs"
+
+[dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "blocking"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+semver = "1"
+
+[profile.release]
+panic = "abort"
+codegen-units = 1
+lto = true
+opt-level = "s"
+strip = true

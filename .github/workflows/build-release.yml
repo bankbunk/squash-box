@@ -1,0 +1,165 @@
+name: Build & Release Squash Box
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Optional GitHub Release tag to publish (e.g. v1.0.0). Leave empty for artifact-only build.'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Portable Windows Release
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust builds
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            src-tauri -> target
+            updater -> target
+
+      - name: Install frontend dependencies & build UI
+        run: |
+          npm ci
+          npm run build
+
+      - name: Run Rust unit tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+
+      - name: Build SquashBox.exe (Tauri v2)
+        run: npx -y @tauri-apps/cli@2 build --no-bundle
+
+      - name: Build SquashBox-Updater.exe
+        run: cargo build --release --manifest-path updater/Cargo.toml
+
+      - name: Download & extract FFmpeg (SVT-AV1-Essential win64 shared)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path 'stage/SquashBox/bin', 'ff_tmp', 'release-assets' | Out-Null
+
+          $essUrl = 'https://github.com/nekotrix/FFmpeg-Builds-SVT-AV1-Essential/releases/download/latest/ffmpeg-master-latest-win64-gpl-shared.zip'
+          $fallbackUrl = 'https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl-shared.zip'
+          $zipPath = 'ff_tmp/ffmpeg.zip'
+
+          try {
+            Write-Host "Downloading SVT-AV1-Essential FFmpeg from nekotrix..."
+            Invoke-WebRequest -Uri $essUrl -OutFile $zipPath -UseBasicParsing
+          } catch {
+            Write-Warning "Primary FFmpeg download failed ($_); falling back to BtbN..."
+            Invoke-WebRequest -Uri $fallbackUrl -OutFile $zipPath -UseBasicParsing
+          }
+
+          Expand-Archive -Path $zipPath -DestinationPath 'ff_tmp/extracted' -Force
+          $binDir = Get-ChildItem -Path 'ff_tmp/extracted' -Directory | Select-Object -First 1 | ForEach-Object { Join-Path $_.FullName 'bin' }
+          if (-not (Test-Path $binDir)) { throw "Extracted FFmpeg archive missing bin/ directory" }
+
+          Get-ChildItem -Path $binDir -File | Where-Object {
+            ($_.Extension -in '.exe', '.dll') -and ($_.Name -ne 'ffplay.exe')
+          } | Copy-Item -Destination 'stage/SquashBox/bin' -Force
+
+          Remove-Item -Recurse -Force 'ff_tmp'
+
+      - name: Smoke-test FFmpeg & SVT-AV1-Essential
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ff = 'stage/SquashBox/bin/ffmpeg.exe'
+          $fp = 'stage/SquashBox/bin/ffprobe.exe'
+          if (-not (Test-Path $ff)) { throw 'ffmpeg.exe missing' }
+          if (-not (Test-Path $fp)) { throw 'ffprobe.exe missing' }
+          $ver = (& $ff -version | Select-Object -First 2) -join "`n"
+          Write-Host $ver
+          $svt = (& $ff -hide_banner -h encoder=libsvtav1) -join "`n"
+          if ($svt -notmatch 'svtav1-params') {
+            throw 'libsvtav1 encoder with svtav1-params not found in bundled ffmpeg.exe'
+          }
+          & $fp -version | Select-Object -First 1
+          Write-Host 'FFmpeg + SVT-AV1-Essential smoke test PASSED.'
+
+      - name: Package portable & update archives
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = ''
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            $tag = $env:GITHUB_REF_NAME
+          } elseif (-not [string]::IsNullOrWhiteSpace('${{ inputs.release_tag }}')) {
+            $tag = '${{ inputs.release_tag }}'
+          }
+          $ver = if ($tag) { $tag.TrimStart('v') } else { '1.0.0' }
+          $fileTag = if ($tag) { $tag } else { "v$ver" }
+
+          Copy-Item 'src-tauri/target/release/SquashBox.exe' 'stage/SquashBox/SquashBox.exe' -Force
+          Copy-Item 'updater/target/release/SquashBox-Updater.exe' 'stage/SquashBox/SquashBox-Updater.exe' -Force
+          Set-Content -Path 'stage/SquashBox/version.txt' -Value $ver -NoNewline
+
+          $portableZip = "release-assets/SquashBox-$fileTag-win64-portable.zip"
+          $updateZip = 'release-assets/SquashBox-update-win64.zip'
+
+          Compress-Archive -Path 'stage/SquashBox' -DestinationPath $portableZip -CompressionLevel Optimal -Force
+
+          New-Item -ItemType Directory -Force -Path 'stage_update' | Out-Null
+          Copy-Item 'stage/SquashBox/SquashBox.exe' 'stage_update/SquashBox.exe' -Force
+          Copy-Item 'stage/SquashBox/SquashBox-Updater.exe' 'stage_update/SquashBox-Updater.exe' -Force
+          Copy-Item 'stage/SquashBox/version.txt' 'stage_update/version.txt' -Force
+          Compress-Archive -Path 'stage_update/*' -DestinationPath $updateZip -CompressionLevel Optimal -Force
+
+          $hashes = @()
+          foreach ($f in @($portableZip, $updateZip)) {
+            $h = (Get-FileHash -Path $f -Algorithm SHA256).Hash.ToLowerInvariant()
+            $name = Split-Path -Leaf $f
+            $hashes += "$h  $name"
+          }
+          Set-Content -Path 'release-assets/checksums.txt' -Value ($hashes -join "`n")
+
+          Get-ChildItem 'release-assets' | Format-Table Name, @{N='MB';E={[math]::Round($_.Length/1MB,2)}} -AutoSize
+          Get-Content 'release-assets/checksums.txt'
+
+          "RELEASE_TAG=$tag" >> $env:GITHUB_ENV
+          "VERSION=$ver" >> $env:GITHUB_ENV
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: squash-box-windows-${{ env.VERSION }}
+          path: release-assets/*
+
+      - name: Publish GitHub Release
+        if: env.RELEASE_TAG != ''
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: Squash Box ${{ env.RELEASE_TAG }}
+          generate_release_notes: true
+          body: |
+            ### Portable Windows Release (x64)
+
+            - **`SquashBox-${{ env.RELEASE_TAG }}-win64-portable.zip`** — Complete ready-to-run portable package including `SquashBox.exe`, `SquashBox-Updater.exe`, and bundled **FFmpeg (SVT-AV1-Essential)** in `./bin/`. Just unzip anywhere and run `SquashBox.exe`.
+            - **`SquashBox-update-win64.zip`** — Lightweight app-only archive used automatically by the in-app updater and `SquashBox-Updater.exe` (preserves your `settings.json` and `./bin/`).
+            - **`checksums.txt`** — SHA-256 hashes verified automatically before updating.
+          files: |
+            release-assets/SquashBox-*-win64-portable.zip
+            release-assets/SquashBox-update-win64.zip
+            release-assets/checksums.txt
