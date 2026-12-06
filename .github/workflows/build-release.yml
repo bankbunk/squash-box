@@ -62,12 +62,31 @@ jobs:
           $essUrl = 'https://github.com/nekotrix/FFmpeg-Builds-SVT-AV1-Essential/releases/download/latest/ffmpeg-master-latest-win64-gpl-shared.zip'
           $fallbackUrl = 'https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl-shared.zip'
           $zipPath = 'ff_tmp/ffmpeg.zip'
+          $metaObj = $null
+
+          try {
+            Write-Host "Querying SVT-AV1-Essential release metadata from nekotrix..."
+            $rel = Invoke-RestMethod -Uri 'https://api.github.com/repos/nekotrix/FFmpeg-Builds-SVT-AV1-Essential/releases/latest' -Headers @{ Accept = 'application/vnd.github+json'; 'User-Agent' = 'SquashBox-CI' }
+            $asset = $rel.assets | Where-Object { $_.name -eq 'ffmpeg-master-latest-win64-gpl-shared.zip' } | Select-Object -First 1
+            if ($asset) {
+              $essUrl = $asset.browser_download_url
+              $metaObj = [ordered]@{
+                assetId = $asset.id
+                updatedAt = $asset.updated_at
+                digest = $asset.digest
+                releaseName = $rel.name
+              }
+            }
+          } catch {
+            Write-Warning "Could not query nekotrix API metadata ($_); using direct URL."
+          }
 
           try {
             Write-Host "Downloading SVT-AV1-Essential FFmpeg from nekotrix..."
             Invoke-WebRequest -Uri $essUrl -OutFile $zipPath -UseBasicParsing
           } catch {
             Write-Warning "Primary FFmpeg download failed ($_); falling back to BtbN..."
+            $metaObj = $null
             Invoke-WebRequest -Uri $fallbackUrl -OutFile $zipPath -UseBasicParsing
           }
 
@@ -78,6 +97,10 @@ jobs:
           Get-ChildItem -Path $binDir -File | Where-Object {
             ($_.Extension -in '.exe', '.dll') -and ($_.Name -ne 'ffplay.exe')
           } | Copy-Item -Destination 'stage/SquashBox/bin' -Force
+
+          if ($metaObj) {
+            $metaObj | ConvertTo-Json | Set-Content -Path 'stage/SquashBox/bin/ffmpeg-release.json' -Encoding UTF8
+          }
 
           Remove-Item -Recurse -Force 'ff_tmp'
 

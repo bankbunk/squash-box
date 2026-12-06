@@ -163,6 +163,24 @@ export interface UpdateInfo {
   checksumsUrl: string | null;
 }
 
+export interface FfmpegUpdateInfo {
+  installed: boolean;
+  installedVersion: string | null;
+  installedDate: string | null;
+  latestDate: string;
+  latestName: string;
+  assetName: string;
+  assetSize: number;
+  hasUpdate: boolean;
+  binDir: string;
+}
+
+export interface FfmpegUpdateResult {
+  system: SystemProfile;
+  message: string;
+  updated: boolean;
+}
+
 export interface TaskProgressEvent {
   kind: 'app_update' | 'ffmpeg_update';
   stage: string;

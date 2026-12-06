@@ -11,7 +11,9 @@ use std::path::PathBuf;
 use tauri::{AppHandle, Manager, State, WindowEvent};
 
 use crate::engine::EngineHandle;
-use crate::models::{AppSettings, BootstrapPayload, QueueSnapshot, SystemProfile, UpdateInfo};
+use crate::models::{
+    AppSettings, BootstrapPayload, FfmpegUpdateInfo, FfmpegUpdateResult, QueueSnapshot, UpdateInfo,
+};
 use crate::paths::AppPaths;
 
 #[tauri::command]
@@ -145,15 +147,29 @@ async fn install_app_update(app: AppHandle, engine: State<'_, EngineHandle>) -> 
 }
 
 #[tauri::command]
+async fn check_ffmpeg_update(
+    engine: State<'_, EngineHandle>,
+) -> Result<FfmpegUpdateInfo, String> {
+    updater::check_ffmpeg_update(engine.paths()).await
+}
+
+#[tauri::command]
 async fn update_ffmpeg(
     app: AppHandle,
     engine: State<'_, EngineHandle>,
-) -> Result<SystemProfile, String> {
+    force: Option<bool>,
+) -> Result<FfmpegUpdateResult, String> {
     if engine.is_running().await {
         return Err("Stop active encodes before updating FFmpeg.".into());
     }
-    updater::update_ffmpeg_essential(&app, engine.paths()).await?;
-    Ok(engine.refresh_system().await)
+    let (message, updated) =
+        updater::update_ffmpeg_essential(&app, engine.paths(), force.unwrap_or(false)).await?;
+    let system = engine.refresh_system().await;
+    Ok(FfmpegUpdateResult {
+        system,
+        message,
+        updated,
+    })
 }
 
 #[tauri::command]
@@ -209,6 +225,7 @@ pub fn run() {
             reveal_path,
             check_app_update,
             install_app_update,
+            check_ffmpeg_update,
             update_ffmpeg,
             cancel_power_action,
             confirm_power_action,

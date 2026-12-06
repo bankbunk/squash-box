@@ -1,6 +1,6 @@
 [package]
 name = "squash-box"
-version = "1.0.0"
+version = "1.0.1"
 description = "Squash Box — Portable local video compressor powered by SVT-AV1-Essential v4"
 authors = ["bankbunk"]
 edition = "2021"

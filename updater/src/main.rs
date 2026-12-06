@@ -7,7 +7,7 @@ use std::thread;
 use std::time::Duration;
 
 use semver::Version;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 const GITHUB_REPO: &str = "bankbunk/squash-box";
@@ -18,14 +18,31 @@ const UPDATER_VERSION: &str = env!("CARGO_PKG_VERSION");
 struct GhRelease {
     tag_name: String,
     #[serde(default)]
+    name: String,
+    #[serde(default)]
     assets: Vec<GhAsset>,
 }
 
 #[derive(Debug, Deserialize)]
 struct GhAsset {
+    #[serde(default)]
+    id: u64,
     name: String,
     size: u64,
+    #[serde(default)]
+    updated_at: String,
+    #[serde(default)]
+    digest: Option<String>,
     browser_download_url: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct InstalledFfmpegMeta {
+    asset_id: Option<u64>,
+    updated_at: Option<String>,
+    digest: Option<String>,
+    release_name: Option<String>,
 }
 
 fn main() {
@@ -64,7 +81,7 @@ fn main() {
     println!();
 
     let result = if update_ffmpeg_only {
-        run_ffmpeg_update(&exe_dir)
+        run_ffmpeg_update(&exe_dir, force)
     } else {
         run_interactive_app_update(&exe_dir, force)
     };
@@ -270,7 +287,7 @@ fn run_interactive_app_update(exe_dir: &Path, force: bool) -> Result<bool, Strin
     Ok(true)
 }
 
-fn run_ffmpeg_update(exe_dir: &Path) -> Result<bool, String> {
+fn run_ffmpeg_update(exe_dir: &Path, force: bool) -> Result<bool, String> {
     print!("  Checking latest SVT-AV1-Essential FFmpeg ({FFMPEG_REPO})... ");
     let _ = io::stdout().flush();
 
@@ -295,7 +312,28 @@ fn run_ffmpeg_update(exe_dir: &Path) -> Result<bool, String> {
                 .find(|a| a.name.contains("win64-gpl-shared") && a.name.ends_with(".zip"))
         })
         .ok_or_else(|| "No win64-gpl-shared.zip asset found.".to_string())?;
-    println!("found {}", asset.name);
+    let build_date = asset.updated_at.get(..10).unwrap_or("latest");
+    println!("build {build_date}");
+
+    let bin_live = exe_dir.join("bin");
+    let meta_path = bin_live.join("ffmpeg-release.json");
+    if !force && bin_live.join("ffmpeg.exe").is_file() {
+        if let Ok(raw) = fs::read_to_string(&meta_path) {
+            if let Ok(meta) = serde_json::from_str::<InstalledFfmpegMeta>(&raw) {
+                let same_digest = match (&meta.digest, &asset.digest) {
+                    (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                    _ => false,
+                };
+                let same_id = meta.asset_id.is_some() && meta.asset_id == Some(asset.id) && asset.id > 0;
+                if same_digest || same_id {
+                    println!();
+                    println!("  [OK] FFmpeg is already up to date (build {build_date}).");
+                    println!("       Location: {}", bin_live.display());
+                    return Ok(true);
+                }
+            }
+        }
+    }
 
     let staging = exe_dir.join("_ffmpeg_staging");
     let _ = fs::remove_dir_all(&staging);
@@ -307,32 +345,64 @@ fn run_ffmpeg_update(exe_dir: &Path) -> Result<bool, String> {
         asset.name,
         asset.size as f64 / 1_048_576.0
     );
-    download_with_bar(&client, &asset.browser_download_url, &zip_path, asset.size)?;
+    if let Err(e) = download_with_bar(&client, &asset.browser_download_url, &zip_path, asset.size) {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(e);
+    }
+
+    if let Some(raw_digest) = &asset.digest {
+        if let Some(expected_hex) = raw_digest.strip_prefix("sha256:") {
+            print!("  Verifying SHA-256 checksum... ");
+            let _ = io::stdout().flush();
+            let actual = sha256_file(&zip_path)?;
+            if !actual.eq_ignore_ascii_case(expected_hex) {
+                let _ = fs::remove_dir_all(&staging);
+                return Err("SHA-256 mismatch on downloaded FFmpeg zip.".into());
+            }
+            println!("VERIFIED");
+        }
+    }
 
     print!("  Extracting ffmpeg, ffprobe & DLLs... ");
     let _ = io::stdout().flush();
     let bin_new = exe_dir.join("bin_new");
     let _ = fs::remove_dir_all(&bin_new);
     fs::create_dir_all(&bin_new).map_err(|e| e.to_string())?;
-    extract_ffmpeg_bin(&zip_path, &bin_new)?;
+    if let Err(e) = extract_ffmpeg_bin(&zip_path, &bin_new) {
+        let _ = fs::remove_dir_all(&staging);
+        let _ = fs::remove_dir_all(&bin_new);
+        return Err(e);
+    }
     let _ = fs::remove_dir_all(&staging);
 
-    let bin_live = exe_dir.join("bin");
+    let meta = InstalledFfmpegMeta {
+        asset_id: if asset.id > 0 { Some(asset.id) } else { None },
+        updated_at: Some(asset.updated_at.clone()),
+        digest: asset.digest.clone(),
+        release_name: Some(rel.name.clone()),
+    };
+    if let Ok(raw) = serde_json::to_string_pretty(&meta) {
+        let _ = fs::write(bin_new.join("ffmpeg-release.json"), raw);
+    }
+
     let bin_old = exe_dir.join("bin_old");
     let _ = fs::remove_dir_all(&bin_old);
     if bin_live.exists() {
-        fs::rename(&bin_live, &bin_old)
-            .map_err(|e| format!("Cannot swap bin/ (close running FFmpeg first): {e}"))?;
+        if let Err(e) = fs::rename(&bin_live, &bin_old) {
+            let _ = fs::remove_dir_all(&bin_new);
+            return Err(format!("Cannot swap bin/ (close running FFmpeg first): {e}"));
+        }
     }
     if let Err(e) = fs::rename(&bin_new, &bin_live) {
         if bin_old.exists() {
             let _ = fs::rename(&bin_old, &bin_live);
         }
+        let _ = fs::remove_dir_all(&bin_new);
         return Err(format!("Failed activating bin/: {e}"));
     }
     let _ = fs::remove_dir_all(&bin_old);
     println!("DONE!");
-    println!("  [OK] FFmpeg (SVT-AV1-Essential) updated in {}", bin_live.display());
+    println!("  [OK] FFmpeg (SVT-AV1-Essential build {build_date}) updated in {}", bin_live.display());
     Ok(true)
 }
 

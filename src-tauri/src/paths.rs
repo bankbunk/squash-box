@@ -77,7 +77,7 @@ impl AppPaths {
         None
     }
 
-    /// Complete a staged self-update of `SquashBox-Updater.exe` safely when the updater isn't running.
+    /// Complete a staged self-update of `SquashBox-Updater.exe` safely and clean stale staging folders.
     pub fn finalize_staged_updater(&self) {
         let staged = self.exe_dir.join("SquashBox-Updater.new.exe");
         let target = self.updater_exe();
@@ -92,6 +92,12 @@ impl AppPaths {
         let old_exe = self.exe_dir.join("SquashBox.exe.old");
         if old_exe.is_file() {
             let _ = fs::remove_file(&old_exe);
+        }
+        for stale in ["_ffmpeg_staging", "_update_staging", "bin_new", "bin_old"] {
+            let d = self.exe_dir.join(stale);
+            if d.is_dir() {
+                let _ = fs::remove_dir_all(&d);
+            }
         }
     }
 

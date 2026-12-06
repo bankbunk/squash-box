@@ -16,6 +16,7 @@ import { useModalDialog } from './lib/useModalDialog';
 import {
   PRESETS,
   type AppSettings,
+  type FfmpegUpdateInfo,
   type PresetId,
   type QueueSnapshot,
   type SystemProfile,
@@ -108,6 +109,8 @@ export function App() {
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('output');
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [ffmpegUpdateInfo, setFfmpegUpdateInfo] = useState<FfmpegUpdateInfo | null>(null);
+  const [checkingFfmpeg, setCheckingFfmpeg] = useState(false);
   const [taskProgress, setTaskProgress] = useState<TaskProgressEvent | null>(null);
   const [toasts, setToasts] = useState<Toast[]>([]);
   const toastId = useRef(1);
@@ -243,12 +246,30 @@ export function App() {
     }
   };
 
+  const handleCheckFfmpeg = async () => {
+    setCheckingFfmpeg(true);
+    try {
+      const info = await bridge.checkFfmpegUpdate();
+      setFfmpegUpdateInfo(info);
+      pushToast(
+        info.hasUpdate
+          ? `New FFmpeg build available (${info.latestDate})`
+          : `FFmpeg is already up to date (build ${info.latestDate})`,
+      );
+    } catch (e) {
+      pushToast(String(e), 'err');
+    } finally {
+      setCheckingFfmpeg(false);
+    }
+  };
+
   const handleUpdateFfmpeg = async () => {
     try {
-      const refreshed = await bridge.updateFfmpeg();
-      setSystem(refreshed);
+      const res = await bridge.updateFfmpeg(false);
+      setSystem(res.system);
       setTaskProgress(null);
-      pushToast('FFmpeg (SVT-AV1-Essential) updated successfully');
+      setFfmpegUpdateInfo((prev) => (prev ? { ...prev, hasUpdate: false, installed: true } : prev));
+      pushToast(res.message);
     } catch (e) {
       setTaskProgress(null);
       pushToast(String(e), 'err');
@@ -431,11 +452,14 @@ export function App() {
         running={queue.running}
         updateInfo={updateInfo}
         checkingUpdate={checkingUpdate}
+        ffmpegUpdateInfo={ffmpegUpdateInfo}
+        checkingFfmpeg={checkingFfmpeg}
         taskProgress={taskProgress}
         onChange={saveSettings}
         onReset={handleResetSettings}
         onCheckUpdate={handleCheckUpdate}
         onInstallUpdate={handleInstallUpdate}
+        onCheckFfmpeg={handleCheckFfmpeg}
         onUpdateFfmpeg={handleUpdateFfmpeg}
         onClose={() => setSettingsOpen(false)}
       />

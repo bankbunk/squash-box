@@ -9,6 +9,7 @@ pub const FFMPEG_REPO: &str = "nekotrix/FFmpeg-Builds-SVT-AV1-Essential";
 pub enum PresetId {
     Av1Essential,
     Av1Tiny,
+    #[serde(rename = "hevc-10bit", alias = "hevc10bit")]
     Hevc10bit,
     AudioOnly,
     Custom,
@@ -336,6 +337,28 @@ pub struct UpdateInfo {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct FfmpegUpdateInfo {
+    pub installed: bool,
+    pub installed_version: Option<String>,
+    pub installed_date: Option<String>,
+    pub latest_date: String,
+    pub latest_name: String,
+    pub asset_name: String,
+    pub asset_size: u64,
+    pub has_update: bool,
+    pub bin_dir: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FfmpegUpdateResult {
+    pub system: SystemProfile,
+    pub message: String,
+    pub updated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TaskProgressEvent {
     pub kind: String, // "app_update" | "ffmpeg_update"
     pub stage: String,
@@ -352,4 +375,20 @@ pub const VIDEO_EXTENSIONS: &[&str] = &[
 pub fn is_video_extension(ext: &str) -> bool {
     let low = ext.trim_start_matches('.').to_ascii_lowercase();
     VIDEO_EXTENSIONS.contains(&low.as_str())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preset_ids_serialize_exact_frontend_kebab_names() {
+        assert_eq!(serde_json::to_string(&PresetId::Av1Essential).unwrap(), "\"av1-essential\"");
+        assert_eq!(serde_json::to_string(&PresetId::Av1Tiny).unwrap(), "\"av1-tiny\"");
+        assert_eq!(serde_json::to_string(&PresetId::Hevc10bit).unwrap(), "\"hevc-10bit\"");
+        assert_eq!(serde_json::to_string(&PresetId::AudioOnly).unwrap(), "\"audio-only\"");
+        assert_eq!(serde_json::to_string(&PresetId::Custom).unwrap(), "\"custom\"");
+        assert_eq!(serde_json::from_str::<PresetId>("\"hevc-10bit\"").unwrap(), PresetId::Hevc10bit);
+        assert_eq!(serde_json::from_str::<PresetId>("\"hevc10bit\"").unwrap(), PresetId::Hevc10bit);
+    }
 }

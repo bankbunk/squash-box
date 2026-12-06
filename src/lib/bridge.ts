@@ -8,6 +8,8 @@ import {
   PRESETS,
   type AppSettings,
   type BootstrapPayload,
+  type FfmpegUpdateInfo,
+  type FfmpegUpdateResult,
   type QueueSnapshot,
   type SystemProfile,
   type TaskProgressEvent,
@@ -513,9 +515,32 @@ export const bridge = {
     return invoke('install_app_update');
   },
 
-  async updateFfmpeg(): Promise<SystemProfile> {
-    if (!isTauriRuntime()) return getDemo().system;
-    return invoke<SystemProfile>('update_ffmpeg');
+  async checkFfmpegUpdate(): Promise<FfmpegUpdateInfo> {
+    if (!isTauriRuntime()) {
+      return {
+        installed: true,
+        installedVersion: 'N-129567-g09c9d50cb6-20261205',
+        installedDate: '2026-12-05',
+        latestDate: '2026-12-05',
+        latestName: 'Latest Auto-Build (2026-12-05)',
+        assetName: 'ffmpeg-master-latest-win64-gpl-shared.zip',
+        assetSize: 92_740_793,
+        hasUpdate: false,
+        binDir: 'D:\\Apps\\SquashBox\\bin',
+      };
+    }
+    return invoke<FfmpegUpdateInfo>('check_ffmpeg_update');
+  },
+
+  async updateFfmpeg(force = false): Promise<FfmpegUpdateResult> {
+    if (!isTauriRuntime()) {
+      return {
+        system: getDemo().system,
+        message: 'FFmpeg is already up to date.',
+        updated: false,
+      };
+    }
+    return invoke<FfmpegUpdateResult>('update_ffmpeg', { force });
   },
 
   async cancelPowerAction(): Promise<void> {

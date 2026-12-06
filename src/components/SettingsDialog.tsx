@@ -14,6 +14,7 @@ import type {
   AppSettings,
   CpuPriority,
   DeleteMode,
+  FfmpegUpdateInfo,
   OutputMode,
   SystemProfile,
   TaskProgressEvent,
@@ -31,11 +32,14 @@ interface SettingsDialogProps {
   running: boolean;
   updateInfo: UpdateInfo | null;
   checkingUpdate: boolean;
+  ffmpegUpdateInfo: FfmpegUpdateInfo | null;
+  checkingFfmpeg: boolean;
   taskProgress: TaskProgressEvent | null;
   onChange: (next: AppSettings) => void;
   onReset: () => void;
   onCheckUpdate: () => void;
   onInstallUpdate: () => void;
+  onCheckFfmpeg: () => void;
   onUpdateFfmpeg: () => void;
   onClose: () => void;
 }
@@ -49,11 +53,14 @@ export function SettingsDialog({
   running,
   updateInfo,
   checkingUpdate,
+  ffmpegUpdateInfo,
+  checkingFfmpeg,
   taskProgress,
   onChange,
   onReset,
   onCheckUpdate,
   onInstallUpdate,
+  onCheckFfmpeg,
   onUpdateFfmpeg,
   onClose,
 }: SettingsDialogProps) {
@@ -394,23 +401,53 @@ export function SettingsDialog({
 
             <div className="info-card">
               <div className="row-between">
-                <div style={{ minWidth: 0 }}>
+                <div style={{ minWidth: 0, flex: 1 }}>
                   <div style={{ fontWeight: 600 }}>FFmpeg (SVT-AV1-Essential)</div>
                   <div className="field-hint mono" style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
                     {system.ffmpegAvailable
                       ? `${system.ffmpegVersion || 'Installed'} · ${system.hasSvtAv1Essential ? 'SVT-AV1 ready' : 'Standard build'}`
-                      : 'Not found in ./bin — click Update FFmpeg to download automatically.'}
+                      : 'Not found in ./bin — click Download FFmpeg to install locally.'}
+                  </div>
+                  <div className="field-hint" style={{ marginTop: 2 }}>
+                    {ffmpegUpdateInfo ? (
+                      ffmpegUpdateInfo.hasUpdate ? (
+                        <span style={{ color: '#fbbf24' }}>
+                          Newer build available: {ffmpegUpdateInfo.latestDate} ({formatBytes(ffmpegUpdateInfo.assetSize)}) · installs into ./bin
+                        </span>
+                      ) : (
+                        <span style={{ color: '#34d399' }}>
+                          Up to date (build {ffmpegUpdateInfo.latestDate}) · stored locally in ./bin
+                        </span>
+                      )
+                    ) : (
+                      'Stored locally inside ./bin (portable — never touches system PATH).'
+                    )}
                   </div>
                 </div>
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  disabled={running || taskProgress != null}
-                  onClick={onUpdateFfmpeg}
-                >
-                  <ArrowDownToLine size={12} />
-                  <span>{system.ffmpegAvailable ? 'Update FFmpeg' : 'Download FFmpeg'}</span>
-                </button>
+                <div className="row" style={{ flexShrink: 0 }}>
+                  {system.ffmpegAvailable && (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={checkingFfmpeg || taskProgress != null}
+                      onClick={onCheckFfmpeg}
+                    >
+                      <RefreshCw size={12} />
+                      <span>{checkingFfmpeg ? 'Checking…' : 'Check'}</span>
+                    </button>
+                  )}
+                  {(!system.ffmpegAvailable || ffmpegUpdateInfo?.hasUpdate) && (
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-primary"
+                      disabled={running || taskProgress != null}
+                      onClick={onUpdateFfmpeg}
+                    >
+                      <ArrowDownToLine size={12} />
+                      <span>{system.ffmpegAvailable ? 'Update Now' : 'Download FFmpeg'}</span>
+                    </button>
+                  )}
+                </div>
               </div>
 
               {taskProgress?.kind === 'ffmpeg_update' && (

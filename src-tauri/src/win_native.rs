@@ -53,10 +53,13 @@ pub fn configure_tokio_hidden_command(
 pub fn reveal_in_explorer(path: &Path) -> Result<(), String> {
     #[cfg(windows)]
     {
-        let arg = format!("/select,{}", path.display());
-        Command::new("explorer.exe")
-            .arg(arg)
-            .spawn()
+        let mut cmd = Command::new("explorer.exe");
+        if path.is_dir() {
+            cmd.arg(path);
+        } else {
+            cmd.arg(format!("/select,{}", path.display()));
+        }
+        cmd.spawn()
             .map_err(|e| format!("Failed opening Explorer: {e}"))?;
         Ok(())
     }
