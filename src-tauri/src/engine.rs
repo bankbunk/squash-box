@@ -363,19 +363,20 @@ impl EngineHandle {
     pub async fn pause_all(&self, app: &AppHandle) {
         {
             let mut guard = self.inner.lock().await;
-            if !guard.running {
+            let g = &mut *guard;
+            if !g.running {
                 return;
             }
-            guard.global_paused = true;
+            g.global_paused = true;
             let now = Instant::now();
-            for (wid, ctrl) in guard.controls.iter_mut() {
+            for (wid, ctrl) in g.controls.iter_mut() {
                 if !ctrl.paused {
                     if let Some(pid) = ctrl.pid {
                         suspend_process(pid);
                     }
                     ctrl.paused = true;
                     ctrl.paused_since = Some(now);
-                    if let Some(ws) = guard.workers.get_mut(wid) {
+                    if let Some(ws) = g.workers.get_mut(wid) {
                         ws.paused = true;
                     }
                 }
@@ -388,12 +389,13 @@ impl EngineHandle {
     pub async fn resume_all(&self, app: &AppHandle) {
         {
             let mut guard = self.inner.lock().await;
-            if !guard.running {
+            let g = &mut *guard;
+            if !g.running {
                 return;
             }
-            guard.global_paused = false;
+            g.global_paused = false;
             let now = Instant::now();
-            for (wid, ctrl) in guard.controls.iter_mut() {
+            for (wid, ctrl) in g.controls.iter_mut() {
                 if ctrl.paused {
                     if let Some(pid) = ctrl.pid {
                         resume_process(pid);
@@ -402,12 +404,12 @@ impl EngineHandle {
                     if let Some(since) = ctrl.paused_since.take() {
                         ctrl.paused_accum_ms += now.duration_since(since).as_millis() as u64;
                     }
-                    if let Some(ws) = guard.workers.get_mut(wid) {
+                    if let Some(ws) = g.workers.get_mut(wid) {
                         ws.paused = false;
                     }
                 }
             }
-            if guard.settings.prevent_sleep {
+            if g.settings.prevent_sleep {
                 set_sleep_prevention(true);
             }
         }
@@ -417,8 +419,9 @@ impl EngineHandle {
     pub async fn toggle_worker_pause(&self, app: &AppHandle, worker_id: usize) {
         {
             let mut guard = self.inner.lock().await;
+            let g = &mut *guard;
             let now = Instant::now();
-            if let Some(ctrl) = guard.controls.get_mut(&worker_id) {
+            if let Some(ctrl) = g.controls.get_mut(&worker_id) {
                 if ctrl.paused {
                     if let Some(pid) = ctrl.pid {
                         resume_process(pid);
@@ -427,7 +430,7 @@ impl EngineHandle {
                     if let Some(since) = ctrl.paused_since.take() {
                         ctrl.paused_accum_ms += now.duration_since(since).as_millis() as u64;
                     }
-                    if let Some(ws) = guard.workers.get_mut(&worker_id) {
+                    if let Some(ws) = g.workers.get_mut(&worker_id) {
                         ws.paused = false;
                     }
                 } else {
@@ -436,13 +439,12 @@ impl EngineHandle {
                     }
                     ctrl.paused = true;
                     ctrl.paused_since = Some(now);
-                    if let Some(ws) = guard.workers.get_mut(&worker_id) {
+                    if let Some(ws) = g.workers.get_mut(&worker_id) {
                         ws.paused = true;
                     }
                 }
             }
-            guard.global_paused =
-                !guard.controls.is_empty() && guard.controls.values().all(|c| c.paused);
+            g.global_paused = !g.controls.is_empty() && g.controls.values().all(|c| c.paused);
         }
         self.emit_snapshot(app).await;
     }
@@ -756,6 +758,7 @@ async fn worker_loop(
                 let snap_item = it.clone();
                 let settings = guard.settings.clone();
                 let system = guard.system.clone();
+                let is_paused = guard.global_paused;
                 let eff_conc = effective_concurrency(&settings, &system);
                 guard.workers.insert(
                     worker_id,
@@ -778,7 +781,7 @@ async fn worker_loop(
                         input_size_bytes: snap_item.input_size_bytes,
                         eta_sec: None,
                         elapsed_sec: 0,
-                        paused: guard.global_paused,
+                        paused: is_paused,
                         source_summary: snap_item
                             .probe
                             .as_ref()
@@ -791,8 +794,8 @@ async fn worker_loop(
                     worker_id,
                     WorkerControl {
                         pid: None,
-                        paused: guard.global_paused,
-                        paused_since: if guard.global_paused {
+                        paused: is_paused,
+                        paused_since: if is_paused {
                             Some(Instant::now())
                         } else {
                             None
@@ -1176,12 +1179,13 @@ async fn process_one_item(
 
     // Check stop / skip flags first
     let (stop_req, skip_req, paused_ms) = {
-        let mut g = inner.lock().await;
-        if let Some(ctrl) = g.controls.get_mut(&worker_id) {
+        let mut guard = inner.lock().await;
+        let stopping = guard.stopping;
+        if let Some(ctrl) = guard.controls.get_mut(&worker_id) {
             ctrl.pid = None;
-            (ctrl.stop_requested || g.stopping, ctrl.skip_requested, ctrl.paused_accum_ms)
+            (ctrl.stop_requested || stopping, ctrl.skip_requested, ctrl.paused_accum_ms)
         } else {
-            (g.stopping, false, 0)
+            (stopping, false, 0)
         }
     };
 
