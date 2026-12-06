@@ -344,7 +344,7 @@ fn swap_binary_atomically(staged: &Path, target: &Path) -> Result<(), String> {
         fs::rename(target, &backup).map_err(|e| format!("Failed backing up current exe: {e}"))?;
     }
 
-    let install_res = fs::rename(staged, target).or_else(|_| {
+    let install_res: io::Result<()> = fs::rename(staged, target).or_else(|_| {
         fs::copy(staged, target)?;
         let _ = fs::remove_file(staged);
         Ok(())
