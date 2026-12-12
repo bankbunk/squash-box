@@ -283,7 +283,7 @@ export function ActiveStage({
             const match = queue.items.find((i) => i.id === w.itemId);
             return (
               <WorkerCard
-                key={w.workerId}
+                key={`${w.workerId}-${w.itemId}`}
                 worker={w}
                 multi={multi}
                 showThumb={settings.listView.showActiveThumb}

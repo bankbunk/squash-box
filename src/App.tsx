@@ -186,9 +186,30 @@ export function App() {
       }
     });
 
+    const mergeMonotonicWorkers = (
+      prev: QueueSnapshot | null,
+      nextWorkers: QueueSnapshot['workers'],
+    ) => {
+      if (!prev || prev.workers.length === 0) return nextWorkers;
+      return nextWorkers.map((nw) => {
+        const pw = prev.workers.find((w) => w.workerId === nw.workerId && w.itemId === nw.itemId);
+        if (!pw) return nw;
+        return {
+          ...nw,
+          progressPct: Math.max(pw.progressPct, nw.progressPct),
+          outTimeSec: Math.max(pw.outTimeSec, nw.outTimeSec),
+          elapsedSec: Math.max(pw.elapsedSec, nw.elapsedSec),
+        };
+      });
+    };
+
     bridge
       .onQueueState((snap) => {
-        if (mounted) setQueue(snap);
+        if (!mounted) return;
+        setQueue((prev) => ({
+          ...snap,
+          workers: mergeMonotonicWorkers(prev, snap.workers),
+        }));
       })
       .then((u) => unlisteners.push(u));
 
@@ -201,7 +222,7 @@ export function App() {
                 ...prev,
                 running: ev.running,
                 paused: ev.paused,
-                workers: ev.workers,
+                workers: mergeMonotonicWorkers(prev, ev.workers),
                 overallPct: ev.overallPct,
                 batchEtaSec: ev.batchEtaSec,
               }

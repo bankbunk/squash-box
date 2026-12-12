@@ -1504,6 +1504,8 @@ async fn process_one_item(
     });
 
     // Stream `-progress pipe:1`
+    let video_active = settings.config.video_codec != "none" && probe.has_video;
+    let mut cur_frame = 0u64;
     let mut cur_out_time_sec = 0.0f64;
     let mut cur_fps = 0.0f64;
     let mut cur_speed = 0.0f64;
@@ -1519,10 +1521,17 @@ async fn process_one_item(
             };
             let v = v.trim();
             match k {
+                "frame" => {
+                    if let Ok(fr) = v.parse::<u64>() {
+                        cur_frame = cur_frame.max(fr);
+                    }
+                }
                 "out_time_us" => {
                     if let Ok(us) = v.parse::<i64>() {
-                        if us >= 0 {
-                            cur_out_time_sec = (us as f64) / 1_000_000.0;
+                        if us >= 0 && (!video_active || cur_frame > 0) {
+                            let sec = (us as f64) / 1_000_000.0;
+                            // Monotonic clamp: prevents `-c:a copy` + SVT-AV1 lookahead interleaving from moving progress backward
+                            cur_out_time_sec = cur_out_time_sec.max(sec);
                         }
                     }
                 }
@@ -1593,14 +1602,15 @@ async fn process_one_item(
                             };
 
                             if let Some(ws) = g.workers.get_mut(&worker_id) {
-                                ws.progress_pct = (pct * 10.0).round() / 10.0;
+                                let next_pct = (pct * 10.0).round() / 10.0;
+                                ws.progress_pct = ws.progress_pct.max(next_pct);
                                 ws.fps = cur_fps;
                                 ws.speed = cur_speed;
-                                ws.out_time_sec = cur_out_time_sec;
-                                ws.current_out_bytes = cur_total_size;
+                                ws.out_time_sec = ws.out_time_sec.max(cur_out_time_sec);
+                                ws.current_out_bytes = ws.current_out_bytes.max(cur_total_size);
                                 ws.est_final_bytes = ema_est_bytes.map(|b| b.round() as u64);
                                 ws.eta_sec = eta_sec;
-                                ws.elapsed_sec = active_elapsed_sec as u64;
+                                ws.elapsed_sec = ws.elapsed_sec.max(active_elapsed_sec as u64);
                             }
                         }
                         emit_worker_progress(inner, app).await;
