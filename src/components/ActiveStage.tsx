@@ -27,16 +27,19 @@ interface ActiveStageProps {
   onStopAll: () => void;
   onToggleWorkerPause: (workerId: number) => void;
   onSkipWorker: (workerId: number) => void;
+  onPlay: (path: string) => void;
 }
 
 function WorkerThumbnail({
   itemId,
   inputSize,
   thumbEpoch,
+  onPlay,
 }: {
   itemId: string;
   inputSize: number;
   thumbEpoch: number;
+  onPlay?: () => void;
 }) {
   const key = `${thumbEpoch}:${itemId}:q:${inputSize}`;
   const [src, setSrc] = useState<string | null | undefined>(() => getCachedThumb(key));
@@ -58,13 +61,23 @@ function WorkerThumbnail({
   }, [key, itemId]);
 
   return (
-    <div className="worker-thumb" aria-hidden="true">
+    <button
+      type="button"
+      className="worker-thumb q-thumb-btn"
+      onClick={onPlay}
+      disabled={!onPlay}
+      title="Play source video in default player"
+      aria-label="Play source video"
+    >
       {src ? (
         <img src={src} alt="" decoding="async" draggable={false} />
       ) : (
         <Film size={14} className="q-thumb-ph" />
       )}
-    </div>
+      <span className="thumb-play-overlay" aria-hidden="true">
+        <Play size={13} fill="currentColor" />
+      </span>
+    </button>
   );
 }
 
@@ -73,6 +86,7 @@ function WorkerCard({
   multi,
   showThumb,
   thumbEpoch,
+  onPlay,
   onTogglePause,
   onSkip,
   onStop,
@@ -81,6 +95,7 @@ function WorkerCard({
   multi: boolean;
   showThumb: boolean;
   thumbEpoch: number;
+  onPlay?: () => void;
   onTogglePause: () => void;
   onSkip: () => void;
   onStop?: () => void;
@@ -126,6 +141,7 @@ function WorkerCard({
             itemId={worker.itemId}
             inputSize={worker.inputSizeBytes}
             thumbEpoch={thumbEpoch}
+            onPlay={onPlay}
           />
         )}
         <div className="worker-title-wrap">
@@ -242,6 +258,7 @@ export function ActiveStage({
   onStopAll,
   onToggleWorkerPause,
   onSkipWorker,
+  onPlay,
 }: ActiveStageProps) {
   const pipeline = describePipeline(
     settings.config.videoCodec,
@@ -262,18 +279,22 @@ export function ActiveStage({
     return (
       <section className="active-stage" aria-label="Active compression progress">
         <div className={`workers-grid ${multi ? 'multi' : ''}`}>
-          {queue.workers.map((w) => (
-            <WorkerCard
-              key={w.workerId}
-              worker={w}
-              multi={multi}
-              showThumb={settings.listView.showActiveThumb}
-              thumbEpoch={thumbEpoch}
-              onTogglePause={() => onToggleWorkerPause(w.workerId)}
-              onSkip={() => onSkipWorker(w.workerId)}
-              onStop={!multi ? onStopAll : undefined}
-            />
-          ))}
+          {queue.workers.map((w) => {
+            const match = queue.items.find((i) => i.id === w.itemId);
+            return (
+              <WorkerCard
+                key={w.workerId}
+                worker={w}
+                multi={multi}
+                showThumb={settings.listView.showActiveThumb}
+                thumbEpoch={thumbEpoch}
+                onPlay={match ? () => onPlay(match.inputPath) : undefined}
+                onTogglePause={() => onToggleWorkerPause(w.workerId)}
+                onSkip={() => onSkipWorker(w.workerId)}
+                onStop={!multi ? onStopAll : undefined}
+              />
+            );
+          })}
         </div>
 
         {(queue.totalCount > 1 || multi) && (

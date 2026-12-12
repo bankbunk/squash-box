@@ -638,6 +638,11 @@ export const bridge = {
     return invoke('reveal_path', { path });
   },
 
+  async openFile(path: string): Promise<void> {
+    if (!isTauriRuntime()) return;
+    return invoke('open_file', { path });
+  },
+
   async checkAppUpdate(): Promise<UpdateInfo> {
     if (!isTauriRuntime()) {
       return {

@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use tauri::window::{ProgressBarState, ProgressBarStatus};
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::{Mutex, Notify, RwLock};
 use tokio::task::JoinSet;
 use uuid::Uuid;
 use walkdir::WalkDir;
@@ -64,6 +64,7 @@ pub struct EngineHandle {
     paths: AppPaths,
     probe_cache: Arc<Mutex<ProbeCache>>,
     thumbs: Arc<ThumbManager>,
+    bin_lock: Arc<RwLock<()>>,
     job_guard: Arc<JobGuard>,
     wake_workers: Arc<Notify>,
 }
@@ -116,6 +117,7 @@ impl EngineHandle {
             paths,
             probe_cache: Arc::new(Mutex::new(probe_cache)),
             thumbs,
+            bin_lock: Arc::new(RwLock::new(())),
             job_guard: Arc::new(JobGuard::new()),
             wake_workers: Arc::new(Notify::new()),
         }
@@ -123,6 +125,10 @@ impl EngineHandle {
 
     pub fn paths(&self) -> &AppPaths {
         &self.paths
+    }
+
+    pub fn bin_lock(&self) -> &Arc<RwLock<()>> {
+        &self.bin_lock
     }
 
     pub async fn get_settings(&self) -> AppSettings {
@@ -251,9 +257,19 @@ impl EngineHandle {
             let inner = self.inner.clone();
             let paths = self.paths.clone();
             let probe_cache = self.probe_cache.clone();
+            let bin_lock = self.bin_lock.clone();
             let app_clone = app.clone();
             tokio::spawn(async move {
-                run_background_probe(to_probe, probe_gen, inner, paths, probe_cache, app_clone).await;
+                run_background_probe(
+                    to_probe,
+                    probe_gen,
+                    inner,
+                    paths,
+                    probe_cache,
+                    bin_lock,
+                    app_clone,
+                )
+                .await;
             });
         }
 
@@ -298,9 +314,6 @@ impl EngineHandle {
     }
 
     pub async fn get_thumbnail(&self, item_id: &str) -> Result<Option<String>, String> {
-        let Some(ffmpeg_bin) = self.paths.find_binary("ffmpeg") else {
-            return Ok(None);
-        };
         let (target_path, duration_sec, is_encoding) = {
             let guard = self.inner.lock().await;
             let Some(it) = guard.items.iter().find(|i| i.id == item_id) else {
@@ -314,6 +327,10 @@ impl EngineHandle {
                 .unwrap_or_else(|| it.input_path.clone());
             let dur = it.probe.as_ref().map(|p| p.duration_sec).unwrap_or(0.0);
             (PathBuf::from(best_path), dur, guard.running)
+        };
+        let _bin_read = self.bin_lock.read().await;
+        let Some(ffmpeg_bin) = self.paths.find_binary("ffmpeg") else {
+            return Ok(None);
         };
         self.thumbs
             .get_thumbnail_data_url(&ffmpeg_bin, &target_path, duration_sec, is_encoding)
@@ -941,6 +958,7 @@ async fn run_background_probe(
     inner: Arc<Mutex<EngineInner>>,
     paths: AppPaths,
     probe_cache: Arc<Mutex<ProbeCache>>,
+    bin_lock: Arc<RwLock<()>>,
     app: AppHandle,
 ) {
     let ffprobe_bin = paths.find_binary("ffprobe");
@@ -1059,9 +1077,18 @@ async fn run_background_probe(
                 while set.len() < target_conc {
                     if let Some((id, path, size, mtime)) = iter.next() {
                         let fp = fp_bin.clone();
-                        set.spawn_blocking(move || {
-                            let res = probe_media_quick(&fp, &path).ok();
-                            (id, path, size, mtime, res)
+                        let bl = bin_lock.clone();
+                        set.spawn(async move {
+                            let _read_guard = bl.read().await;
+                            let res = tokio::task::spawn_blocking(move || {
+                                let r = probe_media_quick(&fp, &path).ok();
+                                (path, r)
+                            })
+                            .await;
+                            match res {
+                                Ok((p, r)) => (id, p, size, mtime, r),
+                                Err(_) => (id, PathBuf::new(), size, mtime, None),
+                            }
                         });
                     } else {
                         break;

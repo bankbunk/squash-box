@@ -70,6 +70,36 @@ pub fn reveal_in_explorer(path: &Path) -> Result<(), String> {
     }
 }
 
+pub fn open_with_default_app(path: &Path) -> Result<(), String> {
+    if !path.is_file() {
+        return Err("Video file no longer exists on disk.".into());
+    }
+    #[cfg(windows)]
+    unsafe {
+        use std::os::windows::ffi::OsStrExt;
+        let op: Vec<u16> = "open\0".encode_utf16().collect();
+        let mut target: Vec<u16> = path.as_os_str().encode_wide().collect();
+        target.push(0);
+        let res = win_ffi::ShellExecuteW(
+            std::ptr::null_mut(),
+            op.as_ptr(),
+            target.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1, // SW_SHOWNORMAL
+        );
+        if res <= 32 {
+            return Err(format!("Could not open file in default player (code {res})."));
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        Ok(())
+    }
+}
+
 #[cfg(windows)]
 mod win_ffi {
     use core::ffi::c_void;
@@ -158,6 +188,18 @@ mod win_ffi {
     #[link(name = "user32")]
     extern "system" {
         pub fn MessageBeep(u_type: u32) -> i32;
+    }
+
+    #[link(name = "shell32")]
+    extern "system" {
+        pub fn ShellExecuteW(
+            hwnd: Handle,
+            lp_operation: *const u16,
+            lp_file: *const u16,
+            lp_parameters: *const u16,
+            lp_directory: *const u16,
+            n_show_cmd: i32,
+        ) -> isize;
     }
 }
 

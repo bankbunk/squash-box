@@ -34,6 +34,8 @@ interface SettingsDialogProps {
   checkingUpdate: boolean;
   ffmpegUpdateInfo: FfmpegUpdateInfo | null;
   checkingFfmpeg: boolean;
+  appUpdateStatus: { text: string; kind: 'ok' | 'err' } | null;
+  ffmpegUpdateStatus: { text: string; kind: 'ok' | 'err' } | null;
   taskProgress: TaskProgressEvent | null;
   onChange: (next: AppSettings) => void;
   onReset: () => void;
@@ -56,6 +58,8 @@ export function SettingsDialog({
   checkingUpdate,
   ffmpegUpdateInfo,
   checkingFfmpeg,
+  appUpdateStatus,
+  ffmpegUpdateStatus,
   taskProgress,
   onChange,
   onReset,
@@ -425,6 +429,12 @@ export function SettingsDialog({
                   </div>
                 </div>
               )}
+
+              {appUpdateStatus && (
+                <div className={`update-status-msg ${appUpdateStatus.kind}`}>
+                  {appUpdateStatus.text}
+                </div>
+              )}
             </div>
 
             <div className="info-card">
@@ -491,6 +501,12 @@ export function SettingsDialog({
                   <div className="bar-track thin">
                     <div className="bar-fill" style={{ width: `${taskProgress.pct}%` }} />
                   </div>
+                </div>
+              )}
+
+              {ffmpegUpdateStatus && (
+                <div className={`update-status-msg ${ffmpegUpdateStatus.kind}`}>
+                  {ffmpegUpdateStatus.text}
                 </div>
               )}
             </div>

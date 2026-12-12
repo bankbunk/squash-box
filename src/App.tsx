@@ -118,12 +118,30 @@ export function App() {
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('output');
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [appUpdateStatus, setAppUpdateStatus] = useState<{ text: string; kind: 'ok' | 'err' } | null>(null);
   const [ffmpegUpdateInfo, setFfmpegUpdateInfo] = useState<FfmpegUpdateInfo | null>(null);
   const [checkingFfmpeg, setCheckingFfmpeg] = useState(false);
+  const [ffmpegUpdateStatus, setFfmpegUpdateStatus] = useState<{ text: string; kind: 'ok' | 'err' } | null>(null);
   const [taskProgress, setTaskProgress] = useState<TaskProgressEvent | null>(null);
   const [thumbEpoch, setThumbEpoch] = useState(() => getThumbCacheEpoch());
   const [toasts, setToasts] = useState<Toast[]>([]);
+  const toastWrapRef = useRef<HTMLDivElement>(null);
   const toastId = useRef(1);
+
+  useEffect(() => {
+    const el = toastWrapRef.current;
+    if (!el || typeof el.showPopover !== 'function') return;
+    try {
+      if (toasts.length > 0) {
+        if (el.matches(':popover-open')) el.hidePopover();
+        el.showPopover();
+      } else if (el.matches(':popover-open')) {
+        el.hidePopover();
+      }
+    } catch {
+      // Fallback for runtimes without popover="manual"
+    }
+  }, [toasts]);
 
   const pushToast = useCallback((text: string, kind: 'ok' | 'err' = 'ok') => {
     const id = toastId.current++;
@@ -327,59 +345,89 @@ export function App() {
 
   const handleCheckUpdate = async () => {
     setCheckingUpdate(true);
+    setAppUpdateStatus(null);
     try {
       const info = await bridge.checkAppUpdate();
       setUpdateInfo(info);
-      pushToast(
-        info.hasUpdate
-          ? `Update v${info.latestVersion} is ready to install`
-          : `Squash Box v${info.currentVersion} is up to date`,
-      );
+      const msg = info.hasUpdate
+        ? `Update v${info.latestVersion} is ready to install`
+        : `Squash Box v${info.currentVersion} is up to date`;
+      setAppUpdateStatus({ text: msg, kind: 'ok' });
+      pushToast(msg);
     } catch (e) {
-      pushToast(String(e), 'err');
+      const msg = String(e);
+      setAppUpdateStatus({ text: msg, kind: 'err' });
+      pushToast(msg, 'err');
     } finally {
       setCheckingUpdate(false);
     }
   };
 
   const handleInstallUpdate = async () => {
+    setAppUpdateStatus(null);
     try {
       await bridge.installAppUpdate();
     } catch (e) {
       setTaskProgress(null);
-      pushToast(String(e), 'err');
+      const msg = String(e);
+      setAppUpdateStatus({ text: msg, kind: 'err' });
+      pushToast(msg, 'err');
     }
   };
 
   const handleCheckFfmpeg = async () => {
     setCheckingFfmpeg(true);
+    setFfmpegUpdateStatus(null);
     try {
       const info = await bridge.checkFfmpegUpdate();
       setFfmpegUpdateInfo(info);
-      pushToast(
-        info.hasUpdate
-          ? `New FFmpeg build available (${info.latestDate})`
-          : `FFmpeg is already up to date (build ${info.latestDate})`,
-      );
+      const msg = info.hasUpdate
+        ? `New FFmpeg build available (${info.latestDate})`
+        : `FFmpeg is already up to date (build ${info.latestDate})`;
+      setFfmpegUpdateStatus({ text: msg, kind: 'ok' });
+      pushToast(msg);
     } catch (e) {
-      pushToast(String(e), 'err');
+      const msg = String(e);
+      setFfmpegUpdateStatus({ text: msg, kind: 'err' });
+      pushToast(msg, 'err');
     } finally {
       setCheckingFfmpeg(false);
     }
   };
 
   const handleUpdateFfmpeg = async () => {
+    setFfmpegUpdateStatus(null);
     try {
       const res = await bridge.updateFfmpeg(false);
       setSystem(res.system);
       setTaskProgress(null);
-      setFfmpegUpdateInfo((prev) => (prev ? { ...prev, hasUpdate: false, installed: true } : prev));
+      setFfmpegUpdateInfo((prev) =>
+        prev
+          ? {
+              ...prev,
+              hasUpdate: false,
+              installed: true,
+              installedVersion: res.system.ffmpegVersion,
+              installedDate: prev.latestDate,
+            }
+          : prev,
+      );
+      setFfmpegUpdateStatus({ text: res.message, kind: 'ok' });
       pushToast(res.message);
     } catch (e) {
       setTaskProgress(null);
-      pushToast(String(e), 'err');
+      const msg = String(e);
+      setFfmpegUpdateStatus({ text: msg, kind: 'err' });
+      pushToast(msg, 'err');
     }
   };
+
+  const handlePlayFile = useCallback(
+    (path: string) => {
+      bridge.openFile(path).catch((e) => pushToast(String(e), 'err'));
+    },
+    [pushToast],
+  );
 
   const handleResetSettings = async () => {
     try {
@@ -537,6 +585,7 @@ export function App() {
           onStopAll={() => bridge.stopQueue()}
           onToggleWorkerPause={(wid) => bridge.toggleWorkerPause(wid)}
           onSkipWorker={(wid) => bridge.skipWorker(wid)}
+          onPlay={handlePlayFile}
         />
 
         <QueueList
@@ -551,6 +600,7 @@ export function App() {
           onRemove={(id) => bridge.removeItem(id).catch((e) => pushToast(String(e), 'err'))}
           onRequeue={(id) => bridge.requeueItem(id).catch((e) => pushToast(String(e), 'err'))}
           onReveal={(path) => bridge.revealPath(path).catch((e) => pushToast(String(e), 'err'))}
+          onPlay={handlePlayFile}
           onAddFiles={handleAddFiles}
           onClearFinished={() => bridge.clearFinished()}
           onClearAll={() => bridge.clearAll().catch((e) => pushToast(String(e), 'err'))}
@@ -588,8 +638,10 @@ export function App() {
         running={queue.running}
         updateInfo={updateInfo}
         checkingUpdate={checkingUpdate}
+        appUpdateStatus={appUpdateStatus}
         ffmpegUpdateInfo={ffmpegUpdateInfo}
         checkingFfmpeg={checkingFfmpeg}
+        ffmpegUpdateStatus={ffmpegUpdateStatus}
         taskProgress={taskProgress}
         onChange={saveSettings}
         onReset={handleResetSettings}
@@ -607,15 +659,19 @@ export function App() {
         onProceed={() => bridge.confirmPowerAction().catch((e) => pushToast(String(e), 'err'))}
       />
 
-      {toasts.length > 0 && (
-        <div className="toast-wrap" role="status" aria-live="polite">
-          {toasts.map((t) => (
-            <div key={t.id} className={`toast ${t.kind}`}>
-              {t.text}
-            </div>
-          ))}
-        </div>
-      )}
+      <div
+        ref={toastWrapRef}
+        popover="manual"
+        className={`toast-wrap ${toasts.length === 0 ? 'empty' : ''}`}
+        role="status"
+        aria-live="polite"
+      >
+        {toasts.map((t) => (
+          <div key={t.id} className={`toast ${t.kind}`}>
+            {t.text}
+          </div>
+        ))}
+      </div>
     </div>
   );
 }

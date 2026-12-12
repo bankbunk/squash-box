@@ -2,12 +2,15 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
+use std::time::Duration;
 
 use futures_util::StreamExt;
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Emitter};
+use tokio::sync::RwLock;
 
 use crate::models::{FfmpegUpdateInfo, TaskProgressEvent, UpdateInfo, APP_VERSION, FFMPEG_REPO, GITHUB_REPO};
 use crate::paths::AppPaths;
@@ -364,6 +367,7 @@ pub async fn check_ffmpeg_update(paths: &AppPaths) -> Result<FfmpegUpdateInfo, S
 pub async fn update_ffmpeg_essential(
     app: &AppHandle,
     paths: &AppPaths,
+    bin_lock: &Arc<RwLock<()>>,
     force: bool,
 ) -> Result<(String, bool), String> {
     let client = http_client()?;
@@ -462,25 +466,48 @@ pub async fn update_ffmpeg_essential(
         let _ = fs::write(bin_new.join("ffmpeg-release.json"), raw);
     }
 
-    // Atomic directory swap bin -> bin_old, bin_new -> bin
+    // Hold exclusive bin_lock while swapping ./bin so background ffprobe & thumbnail workers pause cleanly
+    emit_progress(app, "ffmpeg_update", "Waiting for background FFmpeg tasks…", 99.0, 0, 0);
+    let _bin_guard = bin_lock.write().await;
+
+    // Atomic directory swap bin -> bin_old, bin_new -> bin (with retry backoff for Windows Defender / handle release)
     let bin_live = paths.bin_dir();
     let bin_old = paths.exe_dir.join("bin_old");
     let _ = fs::remove_dir_all(&bin_old);
     if bin_live.exists() {
-        fs::rename(&bin_live, &bin_old).map_err(|e| {
-            format!("Cannot replace bin/ folder (is ffmpeg currently open?): {e}")
-        })?;
+        rename_dir_with_retry(&bin_live, &bin_old)
+            .await
+            .map_err(|e| {
+                format!("Cannot replace ./bin folder (is another ffmpeg/ffprobe process open?): {e}")
+            })?;
     }
-    if let Err(e) = fs::rename(&bin_new, &bin_live) {
+    if let Err(e) = rename_dir_with_retry(&bin_new, &bin_live).await {
         if bin_old.exists() {
-            let _ = fs::rename(&bin_old, &bin_live);
+            let _ = rename_dir_with_retry(&bin_old, &bin_live).await;
         }
         return Err(format!("Failed activating new FFmpeg: {e}"));
     }
+    drop(_bin_guard);
     let _ = fs::remove_dir_all(&bin_old);
 
     emit_progress(app, "ffmpeg_update", "FFmpeg updated!", 100.0, 0, 0);
     Ok((format!("FFmpeg updated to build {}.", check.latest_date), true))
+}
+
+async fn rename_dir_with_retry(from: &Path, to: &Path) -> Result<(), String> {
+    let mut last_err = String::new();
+    for attempt in 0..16u32 {
+        match fs::rename(from, to) {
+            Ok(_) => return Ok(()),
+            Err(e) => {
+                last_err = e.to_string();
+                if attempt < 15 {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+            }
+        }
+    }
+    Err(last_err)
 }
 
 async fn download_file_with_progress(

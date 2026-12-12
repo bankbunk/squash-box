@@ -172,6 +172,11 @@ async fn reveal_path(path: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn open_file(path: String) -> Result<(), String> {
+    win_native::open_with_default_app(&PathBuf::from(path))
+}
+
+#[tauri::command]
 async fn check_app_update() -> Result<UpdateInfo, String> {
     updater::check_app_update().await
 }
@@ -200,8 +205,13 @@ async fn update_ffmpeg(
     if engine.is_running().await {
         return Err("Stop active encodes before updating FFmpeg.".into());
     }
-    let (message, updated) =
-        updater::update_ffmpeg_essential(&app, engine.paths(), force.unwrap_or(false)).await?;
+    let (message, updated) = updater::update_ffmpeg_essential(
+        &app,
+        engine.paths(),
+        engine.bin_lock(),
+        force.unwrap_or(false),
+    )
+    .await?;
     let system = engine.refresh_system().await;
     Ok(FfmpegUpdateResult {
         system,
@@ -265,6 +275,7 @@ pub fn run() {
             reset_settings,
             get_queue,
             reveal_path,
+            open_file,
             check_app_update,
             install_app_update,
             check_ffmpeg_update,

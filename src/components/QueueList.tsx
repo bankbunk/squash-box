@@ -9,6 +9,7 @@ import {
   Folder,
   FolderOpen,
   MoreVertical,
+  Play,
   RotateCcw,
   Search,
   SkipForward,
@@ -46,6 +47,7 @@ interface QueueListProps {
   onRemove: (id: string) => void;
   onRequeue: (id: string) => void;
   onReveal: (path: string) => void;
+  onPlay: (path: string) => void;
   onAddFiles: () => void;
   onClearFinished: () => void;
   onClearAll: () => void;
@@ -82,10 +84,12 @@ function RowThumbnail({
   item,
   density,
   thumbEpoch,
+  onPlay,
 }: {
   item: QueueItem;
   density: RowDensity;
   thumbEpoch: number;
+  onPlay: () => void;
 }) {
   const thumbKey = `${thumbEpoch}:${item.id}:${item.status === 'done' ? 'd' : 'q'}:${item.outputSizeBytes ?? item.inputSizeBytes}`;
   const [src, setSrc] = useState<string | null | undefined>(() => getCachedThumb(thumbKey));
@@ -116,13 +120,22 @@ function RowThumbnail({
   }, [thumbKey, item.id]);
 
   return (
-    <div className={`q-thumb ${density}`} aria-hidden="true">
+    <button
+      type="button"
+      className={`q-thumb q-thumb-btn ${density}`}
+      onClick={onPlay}
+      title="Play video in default player"
+      aria-label={`Play ${item.fileName}`}
+    >
       {src ? (
         <img src={src} alt="" decoding="async" draggable={false} />
       ) : (
         <Film size={density === 'compact' ? 12 : 14} className="q-thumb-ph" />
       )}
-    </div>
+      <span className="thumb-play-overlay" aria-hidden="true">
+        <Play size={density === 'compact' ? 11 : 14} fill="currentColor" />
+      </span>
+    </button>
   );
 }
 
@@ -136,6 +149,7 @@ interface QueueRowProps {
   onRemove: (id: string) => void;
   onRequeue: (id: string) => void;
   onReveal: (path: string) => void;
+  onPlay: (path: string) => void;
 }
 
 const QueueRow = memo(function QueueRow({
@@ -148,11 +162,14 @@ const QueueRow = memo(function QueueRow({
   onRemove,
   onRequeue,
   onReveal,
+  onPlay,
 }: QueueRowProps) {
   const isActive =
     item.status === 'encoding' ||
     item.status === 'probing' ||
     item.status === 'verifying';
+  const targetPath =
+    item.status === 'done' && item.outputPath ? item.outputPath : item.inputPath;
 
   const specParts: string[] = [];
   if (item.probe?.videoCodec) specParts.push(item.probe.videoCodec.toUpperCase());
@@ -235,12 +252,28 @@ const QueueRow = memo(function QueueRow({
           <StatusGlyph status={item.status} />
         </span>
         {listView.showThumbnails && (
-          <RowThumbnail item={item} density={listView.density} thumbEpoch={thumbEpoch} />
+          <RowThumbnail
+            item={item}
+            density={listView.density}
+            thumbEpoch={thumbEpoch}
+            onPlay={() => onPlay(targetPath)}
+          />
         )}
         <div className="q-info">
-          <span className="q-name" title={item.inputPath}>
-            {item.fileName}
-          </span>
+          {listView.showThumbnails ? (
+            <span className="q-name" title={targetPath}>
+              {item.fileName}
+            </span>
+          ) : (
+            <button
+              type="button"
+              className="q-name q-name-btn"
+              onClick={() => onPlay(targetPath)}
+              title={`Play video in default player\n${targetPath}`}
+            >
+              {item.fileName}
+            </button>
+          )}
           <span className={subClass} title={subText}>
             {subText}
           </span>
@@ -273,17 +306,6 @@ const QueueRow = memo(function QueueRow({
                 <Trash2 size={10} />
               </span>
             )}
-            {item.outputPath && (
-              <button
-                type="button"
-                className="btn btn-xs btn-ghost"
-                onClick={() => onReveal(item.outputPath!)}
-                title="Show compressed file in Explorer"
-                aria-label="Show in Explorer"
-              >
-                <FolderOpen size={13} />
-              </button>
-            )}
           </>
         )}
 
@@ -313,6 +335,20 @@ const QueueRow = memo(function QueueRow({
           </button>
         )}
 
+        <button
+          type="button"
+          className="btn btn-xs btn-ghost q-folder-btn"
+          onClick={() => onReveal(targetPath)}
+          title={
+            item.status === 'done' && item.outputPath
+              ? 'Show compressed file in Explorer'
+              : 'Show video folder in Explorer'
+          }
+          aria-label="Open containing folder"
+        >
+          <FolderOpen size={13} />
+        </button>
+
         {!isActive && (
           <button
             type="button"
@@ -341,6 +377,7 @@ export function QueueList({
   onRemove,
   onRequeue,
   onReveal,
+  onPlay,
   onAddFiles,
   onClearFinished,
   onClearAll,
@@ -788,6 +825,7 @@ export function QueueList({
                   onRemove={onRemove}
                   onRequeue={onRequeue}
                   onReveal={onReveal}
+                  onPlay={onPlay}
                 />
               ))}
             </div>

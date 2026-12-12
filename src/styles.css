@@ -114,16 +114,22 @@ input,select,textarea{user-select:text}
 .q-row.active{background:rgba(56,189,248,0.05)}
 .q-left{display:flex;align-items:center;gap:10px;min-width:0;flex:1}
 .q-status-slot{width:16px;display:grid;place-items:center;flex-shrink:0}
-.q-thumb{flex-shrink:0;aspect-ratio:16 / 9;border-radius:var(--r-sm);background:#07080b;border:1px solid var(--border);overflow:hidden;display:grid;place-items:center}
+.q-thumb{position:relative;flex-shrink:0;aspect-ratio:16 / 9;border-radius:var(--r-sm);background:#07080b;border:1px solid var(--border);overflow:hidden;display:grid;place-items:center;padding:0}
+.q-thumb-btn{cursor:pointer;color:var(--text-1);transition:border-color var(--t-fast)}
+.q-thumb-btn:hover:not(:disabled){border-color:rgba(16,185,129,0.65)}
+.thumb-play-overlay{position:absolute;inset:0;display:grid;place-items:center;background:rgba(9,10,13,0.52);color:#eef1f6;opacity:0;transition:opacity var(--t-fast);pointer-events:none}
+.q-thumb-btn:hover:not(:disabled) .thumb-play-overlay,.q-thumb-btn:focus-visible .thumb-play-overlay{opacity:1}
 .q-thumb.compact{width:56px;height:32px}
 .q-thumb.normal{width:72px;height:40px}
 .q-thumb.tall{width:104px;height:58px}
 .q-thumb.xl{width:136px;height:76px;border-radius:var(--r-md)}
 .q-thumb img,.worker-thumb img{width:100%;height:100%;object-fit:cover;object-position:center 22%;display:block}
 .q-thumb-ph{color:var(--text-3);opacity:0.55}
-.worker-thumb{flex-shrink:0;width:68px;height:38px;aspect-ratio:16 / 9;border-radius:var(--r-sm);background:#07080b;border:1px solid var(--border);overflow:hidden;display:grid;place-items:center}
+.worker-thumb{position:relative;flex-shrink:0;width:68px;height:38px;aspect-ratio:16 / 9;border-radius:var(--r-sm);background:#07080b;border:1px solid var(--border);overflow:hidden;display:grid;place-items:center;padding:0}
 .q-info{display:flex;flex-direction:column;gap:2px;min-width:0;flex:1}
 .q-name{font-size:12.5px;font-weight:500;color:var(--text-1);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.q-name-btn{border:none;background:transparent;padding:0;margin:0;font-family:inherit;text-align:left;cursor:pointer;max-width:100%;align-self:flex-start;transition:color var(--t-fast)}
+.q-name-btn:hover{color:var(--accent-bright);text-decoration:underline;text-underline-offset:2px}
 .q-row.density-tall .q-name{font-size:13px}
 .q-row.density-xl .q-name{font-size:13.5px;font-weight:600}
 .q-sub{font-family:var(--font-mono);font-size:11px;color:var(--text-3);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -211,10 +217,14 @@ input,select,textarea{user-select:text}
 .drag-overlay{position:absolute;inset:8px;z-index:80;border-radius:var(--r-lg);border:2px dashed var(--accent);background:rgba(9,10,13,0.88);backdrop-filter:blur(4px);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;pointer-events:none}
 .drag-overlay-text{font-size:16px;font-weight:600;color:var(--accent-bright)}
 .drag-overlay-sub{font-size:12px;color:var(--text-2)}
-.toast-wrap{position:fixed;bottom:14px;right:14px;z-index:90;display:flex;flex-direction:column;gap:6px;max-width:360px}
-.toast{padding:9px 12px;border-radius:var(--r-md);background:var(--bg-raised);border:1px solid var(--border-strong);color:var(--text-1);font-size:12px;box-shadow:0 8px 24px rgba(0,0,0,0.45)}
+.toast-wrap{position:fixed;inset:auto 14px 14px auto;margin:0;padding:0;border:none;background:transparent;overflow:visible;z-index:90;display:flex;flex-direction:column;gap:6px;max-width:380px;pointer-events:none}
+.toast-wrap.empty{display:none}
+.toast{padding:9px 12px;border-radius:var(--r-md);background:var(--bg-raised);border:1px solid var(--border-strong);color:var(--text-1);font-size:12px;box-shadow:0 8px 24px rgba(0,0,0,0.45);pointer-events:auto}
 .toast.ok{border-color:rgba(16,185,129,0.5)}
 .toast.err{border-color:rgba(244,63,94,0.5);color:#fecdd3}
+.update-status-msg{margin-top:6px;padding:6px 9px;border-radius:var(--r-sm);font-size:11.5px;line-height:1.4;border:1px solid var(--border)}
+.update-status-msg.ok{background:var(--accent-dim);border-color:rgba(16,185,129,0.35);color:#a7f3d0}
+.update-status-msg.err{background:var(--rose-dim);border-color:rgba(244,63,94,0.4);color:#fecdd3}
 dialog{padding:0;border:1px solid var(--border-strong);border-radius:var(--r-lg);background:var(--bg-panel);color:var(--text-1);width:min(620px,calc(100vw - 32px));max-height:calc(100vh - 48px);box-shadow:0 24px 64px rgba(0,0,0,0.65);overflow:hidden}
 dialog[open]{display:flex;flex-direction:column}
 dialog:modal{overscroll-behavior:contain}
