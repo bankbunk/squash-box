@@ -1,18 +1,41 @@
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::models::{AppSettings, OutputMode, QueueItem, QueueSortMode};
+use crate::models::{
+    AppSettings, ItemStatus, OutputMode, QueueItem, QueueSortMode, SavedQueueSummary,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PersistedQueue {
     #[serde(default)]
+    pub name: String,
+    #[serde(default)]
     pub sort_mode: QueueSortMode,
     #[serde(default)]
+    pub source_folders: Vec<String>,
+    #[serde(default)]
     pub items: Vec<QueueItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct QueuesIndex {
+    #[serde(default)]
+    pub last_active_queue_id: Option<String>,
+    #[serde(default)]
+    pub queues: Vec<SavedQueueSummary>,
+}
+
+pub fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 static TMP_WRITE_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -54,6 +77,19 @@ impl AppPaths {
 
     pub fn queue_file(&self) -> PathBuf {
         self.data_dir.join("queue.json")
+    }
+
+    pub fn queues_dir(&self) -> PathBuf {
+        self.data_dir.join("queues")
+    }
+
+    pub fn queues_index_file(&self) -> PathBuf {
+        self.queues_dir().join("index.json")
+    }
+
+    pub fn queue_slot_file(&self, id: &str) -> PathBuf {
+        let safe = sanitize_folder_segment(id, "queue");
+        self.queues_dir().join(format!("{safe}.json"))
     }
 
     pub fn probe_cache_file(&self) -> PathBuf {
@@ -133,9 +169,66 @@ impl AppPaths {
         atomic_write_json(&self.settings_file(), settings)
     }
 
-    pub fn load_queue_state(&self) -> (Vec<QueueItem>, QueueSortMode) {
-        let path = self.queue_file();
-        let Ok(raw) = fs::read_to_string(&path) else {
+    pub fn load_queues_index_or_migrate(&self) -> QueuesIndex {
+        let index_path = self.queues_index_file();
+        if index_path.is_file() {
+            if let Ok(raw) = fs::read_to_string(&index_path) {
+                if let Ok(mut idx) = serde_json::from_str::<QueuesIndex>(&raw) {
+                    idx.queues.retain(|q| !q.id.is_empty() && self.queue_slot_file(&q.id).is_file());
+                    idx.queues.sort_by(|a, b| b.updated_at_ms.cmp(&a.updated_at_ms));
+                    if let Some(ref last) = idx.last_active_queue_id {
+                        if !idx.queues.iter().any(|q| &q.id == last) {
+                            idx.last_active_queue_id = None;
+                        }
+                    }
+                    return idx;
+                }
+            }
+        }
+
+        // One-time seamless migration from legacy single queue.json (v1.0–v1.1.3)
+        let legacy_path = self.queue_file();
+        if legacy_path.is_file() {
+            let (items, sort_mode) = self.load_legacy_queue_file(&legacy_path);
+            if !items.is_empty() {
+                let (name, source_folders) = infer_queue_name_and_roots_from_items(&items);
+                let id = "ql_migrated".to_string();
+                let payload = PersistedQueue {
+                    name: name.clone(),
+                    sort_mode,
+                    source_folders: source_folders.clone(),
+                    items: items.clone(),
+                };
+                if self.save_queue_slot(&id, &payload).is_ok() {
+                    let summary = summarize_queue(
+                        &id,
+                        &name,
+                        sort_mode,
+                        &source_folders,
+                        &items,
+                        now_unix_ms(),
+                    );
+                    let idx = QueuesIndex {
+                        last_active_queue_id: Some(id),
+                        queues: vec![summary],
+                    };
+                    if self.save_queues_index(&idx).is_ok() {
+                        let _ = fs::remove_file(&legacy_path);
+                    }
+                    return idx;
+                }
+            } else {
+                let empty = QueuesIndex::default();
+                let _ = self.save_queues_index(&empty);
+                let _ = fs::remove_file(&legacy_path);
+            }
+        }
+
+        QueuesIndex::default()
+    }
+
+    fn load_legacy_queue_file(&self, path: &Path) -> (Vec<QueueItem>, QueueSortMode) {
+        let Ok(raw) = fs::read_to_string(path) else {
             return (Vec::new(), QueueSortMode::Default);
         };
         if let Ok(pq) = serde_json::from_str::<PersistedQueue>(&raw) {
@@ -146,26 +239,214 @@ impl AppPaths {
             };
             return (pq.items, mode);
         }
-        // Backward compatibility with legacy v1.0–v1.1.2 array-only queue.json
         let items = serde_json::from_str::<Vec<QueueItem>>(&raw).unwrap_or_default();
         (items, QueueSortMode::Default)
     }
 
-    pub fn save_queue_state(&self, items: &[QueueItem], sort_mode: QueueSortMode) -> Result<(), String> {
-        let payload = PersistedQueue {
-            sort_mode: if items.is_empty() {
-                QueueSortMode::Default
-            } else {
-                sort_mode
-            },
-            items: items.to_vec(),
-        };
-        if items.len() > 200 {
-            atomic_write_json_compact(&self.queue_file(), &payload)
+    pub fn save_queues_index(&self, index: &QueuesIndex) -> Result<(), String> {
+        atomic_write_json(&self.queues_index_file(), index)
+    }
+
+    pub fn load_queue_slot(&self, id: &str) -> Option<PersistedQueue> {
+        let path = self.queue_slot_file(id);
+        let raw = fs::read_to_string(&path).ok()?;
+        serde_json::from_str::<PersistedQueue>(&raw).ok()
+    }
+
+    pub fn save_queue_slot(&self, id: &str, payload: &PersistedQueue) -> Result<(), String> {
+        let path = self.queue_slot_file(id);
+        if payload.items.len() > 200 {
+            atomic_write_json_compact(&path, payload)
         } else {
-            atomic_write_json(&self.queue_file(), &payload)
+            atomic_write_json(&path, payload)
         }
     }
+
+    pub fn delete_queue_slot(&self, id: &str) {
+        let _ = fs::remove_file(self.queue_slot_file(id));
+    }
+}
+
+pub fn summarize_queue(
+    id: &str,
+    name: &str,
+    sort_mode: QueueSortMode,
+    source_folders: &[String],
+    items: &[QueueItem],
+    updated_at_ms: u64,
+) -> SavedQueueSummary {
+    let mut queued_count = 0usize;
+    let mut done_count = 0usize;
+    let mut skipped_count = 0usize;
+    let mut error_count = 0usize;
+    let mut total_input_bytes = 0u64;
+    let mut total_saved_bytes = 0i64;
+
+    for it in items {
+        total_input_bytes = total_input_bytes.saturating_add(it.input_size_bytes);
+        match it.status {
+            ItemStatus::Queued | ItemStatus::Probing | ItemStatus::Encoding | ItemStatus::Verifying => {
+                queued_count += 1;
+            }
+            ItemStatus::Done => {
+                done_count += 1;
+                if let Some(sb) = it.saved_bytes {
+                    total_saved_bytes = total_saved_bytes.saturating_add(sb);
+                }
+            }
+            ItemStatus::Skipped => skipped_count += 1,
+            ItemStatus::Error | ItemStatus::Cancelled => error_count += 1,
+        }
+    }
+
+    SavedQueueSummary {
+        id: id.to_string(),
+        name: name.to_string(),
+        sort_mode,
+        total_count: items.len(),
+        queued_count,
+        done_count,
+        skipped_count,
+        error_count,
+        total_input_bytes,
+        total_saved_bytes,
+        source_folders: source_folders.to_vec(),
+        updated_at_ms,
+    }
+}
+
+pub fn make_unique_queue_name(base: &str, existing_names: &[String]) -> String {
+    let cleaned = clamp_queue_name(base);
+    let root = if cleaned.is_empty() {
+        "Quick Batch".to_string()
+    } else {
+        cleaned
+    };
+    let exists = |cand: &str| existing_names.iter().any(|e| e.eq_ignore_ascii_case(cand));
+    if !exists(&root) {
+        return root;
+    }
+    for n in 2..=999 {
+        let cand = format!("{root} ({n})");
+        if !exists(&cand) {
+            return cand;
+        }
+    }
+    root
+}
+
+pub fn clamp_queue_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.chars().count() <= 48 {
+        trimmed.to_string()
+    } else {
+        let s: String = trimmed.chars().take(47).collect();
+        format!("{}…", s.trim_end())
+    }
+}
+
+pub fn infer_queue_name_from_inputs(
+    raw_paths: &[String],
+    added_dirs: &[String],
+    existing_names: &[String],
+) -> String {
+    let base = if !added_dirs.is_empty() {
+        let first_name = Path::new(&added_dirs[0])
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("Folder");
+        if added_dirs.len() == 1 {
+            first_name.to_string()
+        } else {
+            format!("{first_name} + {}", added_dirs.len() - 1)
+        }
+    } else if raw_paths.len() == 1 {
+        Path::new(&raw_paths[0])
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("Quick Batch")
+            .to_string()
+    } else {
+        // Multiple loose files: if all share the same non-root parent folder, use its name
+        let parents: Vec<String> = raw_paths
+            .iter()
+            .filter_map(|p| Path::new(p).parent())
+            .filter_map(|d| d.file_name().and_then(|n| n.to_str()))
+            .map(|s| s.to_string())
+            .collect();
+        if !parents.is_empty()
+            && parents.len() == raw_paths.len()
+            && parents.iter().all(|p| p.eq_ignore_ascii_case(&parents[0]))
+        {
+            parents[0].clone()
+        } else {
+            "Quick Batch".to_string()
+        }
+    };
+    make_unique_queue_name(&base, existing_names)
+}
+
+pub fn infer_queue_name_and_roots_from_items(items: &[QueueItem]) -> (String, Vec<String>) {
+    if items.is_empty() {
+        return ("Quick Batch".to_string(), Vec::new());
+    }
+    if items.len() == 1 {
+        let stem = Path::new(&items[0].input_path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("Previous Queue");
+        return (clamp_queue_name(stem), Vec::new());
+    }
+
+    let mut common: Option<Vec<Component<'_>>> = None;
+    for it in items {
+        let Some(parent) = Path::new(&it.input_path).parent() else {
+            common = Some(Vec::new());
+            break;
+        };
+        let comps: Vec<Component<'_>> = parent.components().collect();
+        match &mut common {
+            None => common = Some(comps),
+            Some(prefix) => {
+                let mut keep = 0usize;
+                for (a, b) in prefix.iter().zip(comps.iter()) {
+                    let eq = a
+                        .as_os_str()
+                        .to_string_lossy()
+                        .eq_ignore_ascii_case(&b.as_os_str().to_string_lossy());
+                    if eq {
+                        keep += 1;
+                    } else {
+                        break;
+                    }
+                }
+                prefix.truncate(keep);
+            }
+        }
+    }
+
+    if let Some(prefix) = common {
+        let has_normal = prefix.iter().any(|c| matches!(c, Component::Normal(_)));
+        if has_normal {
+            let mut pb = PathBuf::new();
+            for c in &prefix {
+                pb.push(c.as_os_str());
+            }
+            if let Some(name) = pb.file_name().and_then(|s| s.to_str()) {
+                let roots = if items.len() >= 3 && pb.is_dir() {
+                    vec![pb.to_string_lossy().to_string()]
+                } else {
+                    Vec::new()
+                };
+                return (clamp_queue_name(name), roots);
+            }
+        }
+    }
+
+    ("Previous Queue".to_string(), Vec::new())
 }
 
 fn is_dir_writable(dir: &Path) -> bool {
@@ -365,4 +646,82 @@ pub fn unique_path(desired: &Path, avoid: Option<&Path>) -> PathBuf {
         }
     }
     desired.to_path_buf()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_item(path: &str, status: ItemStatus) -> QueueItem {
+        QueueItem {
+            id: "q_1".into(),
+            input_path: path.into(),
+            file_name: "a.mp4".into(),
+            relative_dir: String::new(),
+            input_size_bytes: 1_000_000,
+            probe: None,
+            status,
+            output_path: None,
+            output_size_bytes: None,
+            saved_bytes: None,
+            saved_pct: None,
+            elapsed_sec: None,
+            verified: false,
+            original_deleted: false,
+            force_encode: false,
+            added_seq: 1,
+            finished_seq: 0,
+            mtime_ms: 0,
+            note: None,
+            error: None,
+        }
+    }
+
+    #[test]
+    fn infers_common_folder_name_and_dedupes_names() {
+        let items = vec![
+            dummy_item("I:\\Dream Box\\ASMR\\sub1\\a.mp4", ItemStatus::Queued),
+            dummy_item("I:\\Dream Box\\ASMR\\b.mp4", ItemStatus::Done),
+        ];
+        let (name, _) = infer_queue_name_and_roots_from_items(&items);
+        assert_eq!(name, "ASMR");
+
+        let existing = vec!["ASMR".to_string(), "ASMR (2)".to_string()];
+        assert_eq!(make_unique_queue_name("ASMR", &existing), "ASMR (3)");
+        assert_eq!(make_unique_queue_name("  ", &existing), "Quick Batch");
+    }
+
+    #[test]
+    fn migrates_legacy_queue_json_once_into_queues_dir() {
+        let root = std::env::temp_dir().join(format!(
+            "squash_box_mig_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let paths = AppPaths {
+            exe_dir: root.clone(),
+            data_dir: root.clone(),
+            portable_mode: true,
+        };
+
+        let legacy_items = vec![
+            dummy_item("I:\\Videos\\Clips\\a.mp4", ItemStatus::Queued),
+            dummy_item("I:\\Videos\\Clips\\b.mp4", ItemStatus::Done),
+        ];
+        let legacy_json = serde_json::to_string(&legacy_items).unwrap();
+        fs::write(paths.queue_file(), legacy_json).unwrap();
+
+        let idx = paths.load_queues_index_or_migrate();
+        assert_eq!(idx.queues.len(), 1);
+        assert_eq!(idx.queues[0].name, "Clips");
+        assert_eq!(idx.queues[0].queued_count, 1);
+        assert_eq!(idx.queues[0].done_count, 1);
+        assert!(!paths.queue_file().exists());
+        assert!(paths.queues_index_file().is_file());
+        assert!(paths.load_queue_slot(&idx.queues[0].id).is_some());
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

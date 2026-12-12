@@ -5,16 +5,23 @@ import {
   FileVideo,
   Film,
   FolderPlus,
+  ListVideo,
   Pause,
   Play,
   ShieldCheck,
   SkipForward,
   Square,
+  Trash2,
   Upload,
 } from 'lucide-react';
 import { describePipeline, formatBytes, formatDuration, formatEta } from '../lib/format';
 import { getCachedThumb, requestThumb } from '../lib/thumbCache';
-import type { ActiveWorkerState, AppSettings, QueueSnapshot } from '../types';
+import {
+  SORT_OPTIONS,
+  type ActiveWorkerState,
+  type AppSettings,
+  type QueueSnapshot,
+} from '../types';
 
 interface ActiveStageProps {
   queue: QueueSnapshot;
@@ -31,6 +38,8 @@ interface ActiveStageProps {
   onToggleWorkerPause: (workerId: number) => void;
   onSkipWorker: (workerId: number) => void;
   onPlay: (path: string) => void;
+  onSwitchQueue: (id: string) => void;
+  onDeleteQueue: (id: string) => void;
 }
 
 function WorkerThumbnail({
@@ -286,6 +295,8 @@ export function ActiveStage({
   onToggleWorkerPause,
   onSkipWorker,
   onPlay,
+  onSwitchQueue,
+  onDeleteQueue,
 }: ActiveStageProps) {
   const pipeline = describePipeline(
     settings.config.videoCodec,
@@ -391,9 +402,9 @@ export function ActiveStage({
     );
   }
 
-  // State B: Empty queue — full Drop Hero
+  // State B: Empty queue — full Drop Hero (+ Saved Queues strip underneath when parked queues exist)
   if (queue.totalCount === 0) {
-    return (
+    const hero = (
       <section className="drop-hero" aria-label="Drop videos or folders">
         <div className="drop-emblem" aria-hidden="true">
           <Upload size={22} />
@@ -417,6 +428,60 @@ export function ActiveStage({
           <span>{pipeline}</span>
         </div>
       </section>
+    );
+
+    if (queue.savedQueues.length === 0) return hero;
+
+    return (
+      <div className="empty-workspace">
+        {hero}
+        <section className="saved-queues-panel" aria-label="Saved queues">
+          <div className="saved-queues-head">
+            <span className="queue-title">Saved Queues ({queue.savedQueues.length})</span>
+            <span className="saved-queues-hint">Click any queue to open · never auto-starts</span>
+          </div>
+          <div className="saved-queues-list scroller">
+            {queue.savedQueues.map((sq) => {
+              const sortMeta = SORT_OPTIONS.find((s) => s.id === sq.sortMode);
+              const metaParts: string[] = [];
+              if (sq.queuedCount > 0) metaParts.push(`${sq.queuedCount.toLocaleString()} left`);
+              if (sq.doneCount > 0) metaParts.push(`${sq.doneCount.toLocaleString()} done`);
+              if (sq.queuedCount === 0 && sq.doneCount > 0) metaParts.push('Complete');
+              if (sq.totalSavedBytes > 0) metaParts.push(`−${formatBytes(sq.totalSavedBytes)}`);
+              else if (sq.totalInputBytes > 0) metaParts.push(formatBytes(sq.totalInputBytes));
+              return (
+                <div key={sq.id} className="saved-queue-row">
+                  <button
+                    type="button"
+                    className="saved-queue-main"
+                    onClick={() => onSwitchQueue(sq.id)}
+                    title={`Open "${sq.name}" (does not auto-start compression)`}
+                  >
+                    <ListVideo size={14} className="saved-queue-ico" />
+                    <span className="saved-queue-info">
+                      <span className="saved-queue-name">{sq.name}</span>
+                      <span className="saved-queue-meta mono">{metaParts.join(' · ')}</span>
+                    </span>
+                    {sq.sortMode !== 'default' && sortMeta && (
+                      <span className="badge">{sortMeta.shortLabel}</span>
+                    )}
+                    <span className="saved-queue-open">Open</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-xs btn-ghost saved-queue-del"
+                    onClick={() => onDeleteQueue(sq.id)}
+                    title="Remove saved queue list (video files on disk stay untouched)"
+                    aria-label={`Remove queue ${sq.name}`}
+                  >
+                    <Trash2 size={12} />
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      </div>
     );
   }
 

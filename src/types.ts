@@ -3,6 +3,7 @@ export type OutputMode = 'same_folder' | 'subfolder' | 'custom_folder';
 export type DeleteMode = 'recycle_bin' | 'permanent';
 export type CpuPriority = 'background' | 'eco' | 'normal';
 export type AfterFinishAction = 'nothing' | 'beep' | 'sleep' | 'shutdown';
+export type StartupBehavior = 'open_unfinished' | 'drop_box';
 export type RowDensity = 'compact' | 'normal' | 'tall' | 'xl';
 export type QueueSortMode =
   | 'default'
@@ -88,6 +89,7 @@ export interface AppSettings {
   preventSleep: boolean;
   afterFinish: AfterFinishAction;
   checkUpdatesOnStartup: boolean;
+  startupBehavior: StartupBehavior;
   listView: ListViewPrefs;
 }
 
@@ -171,7 +173,26 @@ export interface ActiveWorkerState {
   targetSummary: string;
 }
 
+export interface SavedQueueSummary {
+  id: string;
+  name: string;
+  sortMode: QueueSortMode;
+  totalCount: number;
+  queuedCount: number;
+  doneCount: number;
+  skippedCount: number;
+  errorCount: number;
+  totalInputBytes: number;
+  totalSavedBytes: number;
+  sourceFolders: string[];
+  updatedAtMs: number;
+}
+
 export interface QueueSnapshot {
+  activeQueueId: string | null;
+  activeQueueName: string;
+  activeSourceFolders: string[];
+  savedQueues: SavedQueueSummary[];
   running: boolean;
   paused: boolean;
   effectiveConcurrency: number;

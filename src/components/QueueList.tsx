@@ -4,12 +4,17 @@ import {
   ArrowUpDown,
   Check,
   CheckCircle2,
+  ChevronDown,
   Clock,
   Film,
   Folder,
   FolderOpen,
+  ListVideo,
   MoreVertical,
+  Pencil,
   Play,
+  Plus,
+  RefreshCw,
   RotateCcw,
   Search,
   SkipForward,
@@ -51,6 +56,11 @@ interface QueueListProps {
   onAddFiles: () => void;
   onClearFinished: () => void;
   onClearAll: () => void;
+  onNewQueue: () => void;
+  onSwitchQueue: (id: string) => void;
+  onRenameQueue: (id: string, name: string) => void;
+  onDeleteQueue: (id: string) => void;
+  onRescanFolders: () => void;
 }
 
 type StatusFilter = 'all' | 'done' | 'skipped' | 'error';
@@ -401,19 +411,64 @@ export function QueueList({
   onAddFiles,
   onClearFinished,
   onClearAll,
+  onNewQueue,
+  onSwitchQueue,
+  onRenameQueue,
+  onDeleteQueue,
+  onRescanFolders,
 }: QueueListProps) {
+  const queuePop = useAnchoredPopover({ align: 'start' });
   const sortPop = useAnchoredPopover({ align: 'end' });
   const viewPop = useAnchoredPopover({ align: 'end' });
 
   const scrollerRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const renameInputRef = useRef<HTMLInputElement>(null);
   const [scrollTop, setScrollTop] = useState(0);
   const [viewportHeight, setViewportHeight] = useState(360);
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
+  const [renamingId, setRenamingId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState('');
   const [statusAnnouncement, setStatusAnnouncement] = useState('');
   const rafRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    setStatusFilter('all');
+    setSearchQuery('');
+    setSearchOpen(false);
+    if (scrollerRef.current) {
+      scrollerRef.current.scrollTop = 0;
+      setScrollTop(0);
+    }
+  }, [queue.activeQueueId]);
+
+  useEffect(() => {
+    if (!queuePop.open) {
+      setRenamingId(null);
+      setRenameDraft('');
+    }
+  }, [queuePop.open]);
+
+  const startRename = (id: string, currentName: string) => {
+    setRenamingId(id);
+    setRenameDraft(currentName);
+    window.setTimeout(() => {
+      renameInputRef.current?.focus();
+      renameInputRef.current?.select();
+    }, 15);
+  };
+
+  const commitRename = () => {
+    if (!renamingId) return;
+    const trimmed = renameDraft.trim();
+    if (trimmed) {
+      onRenameQueue(renamingId, trimmed);
+    }
+    setRenamingId(null);
+    setRenameDraft('');
+  };
 
   useEffect(() => {
     if (statusFilter === 'done' && queue.doneCount === 0) setStatusFilter('all');
@@ -538,21 +593,195 @@ export function QueueList({
 
       <div className="queue-head">
         <div className="queue-head-left">
-          {statusFilter !== 'all' ? (
-            <button
-              type="button"
-              className="queue-title queue-title-btn"
-              onClick={() => toggleStatusFilter('all')}
-              title="Showing filtered view — click to show all queue items"
-            >
-              Queue ({filteredItems.length.toLocaleString()} / {queue.totalCount.toLocaleString()})
-            </button>
-          ) : (
-            <span className="queue-title">
-              Queue ({searchQuery.trim() ? `${filteredItems.length.toLocaleString()} / ` : ''}
-              {queue.totalCount.toLocaleString()})
-            </span>
-          )}
+          {/* Queue Switcher pill + quick + New Queue button */}
+          <div className="queue-switch-group">
+            <div className="popover-wrap">
+              <button
+                ref={queuePop.triggerRef}
+                id={queuePop.triggerId}
+                type="button"
+                popoverTarget={queuePop.popoverId}
+                disabled={queue.running}
+                className={`queue-switcher ${queuePop.open ? 'open' : ''}`}
+                style={queuePop.triggerStyle}
+                aria-expanded={queuePop.open}
+                aria-controls={queuePop.popoverId}
+                title={
+                  queue.running
+                    ? `${queue.activeQueueName || 'Queue'} — stop encoding to switch queues`
+                    : `Switch, rename, or create queues (${queue.savedQueues.length} saved)`
+                }
+              >
+                <ListVideo size={12} className="queue-switcher-ico" />
+                <span className="queue-switcher-name">{queue.activeQueueName || 'Queue'}</span>
+                <span className="queue-switcher-count mono">
+                  {statusFilter !== 'all' || searchQuery.trim()
+                    ? `${filteredItems.length.toLocaleString()}/${queue.totalCount.toLocaleString()}`
+                    : queue.totalCount.toLocaleString()}
+                </span>
+                <ChevronDown size={11} className="queue-switcher-caret" />
+              </button>
+
+              <div
+                ref={queuePop.popoverRef}
+                id={queuePop.popoverId}
+                popover="auto"
+                className={`pop-panel queue-pop ${queuePop.alignClass}`}
+                style={queuePop.popoverStyle}
+                aria-labelledby={queuePop.triggerId}
+              >
+                <div className="pop-section-row">
+                  <span className="pop-section-label" style={{ padding: 0 }}>
+                    Saved Queues
+                  </span>
+                  <span className="pop-session-note">Auto-saved</span>
+                </div>
+
+                <div className="pop-list">
+                  {queue.savedQueues.map((sq) => {
+                    const isCurrent = sq.id === queue.activeQueueId;
+                    const sortMeta = SORT_OPTIONS.find((s) => s.id === sq.sortMode);
+                    const subParts: string[] = [];
+                    if (sq.queuedCount > 0) subParts.push(`${sq.queuedCount.toLocaleString()} left`);
+                    if (sq.doneCount > 0) subParts.push(`${sq.doneCount.toLocaleString()} done`);
+                    if (sq.queuedCount === 0 && sq.doneCount > 0) subParts.push('Complete');
+                    if (sq.totalSavedBytes > 0) subParts.push(`−${formatBytes(sq.totalSavedBytes)}`);
+                    else if (sq.totalInputBytes > 0) subParts.push(formatBytes(sq.totalInputBytes));
+                    if (sq.sortMode !== 'default' && sortMeta) subParts.push(sortMeta.shortLabel);
+
+                    if (renamingId === sq.id) {
+                      return (
+                        <form
+                          key={sq.id}
+                          className="queue-rename-form"
+                          onSubmit={(e) => {
+                            e.preventDefault();
+                            commitRename();
+                          }}
+                        >
+                          <input
+                            ref={renameInputRef}
+                            className="input queue-rename-input"
+                            value={renameDraft}
+                            maxLength={48}
+                            onChange={(e) => setRenameDraft(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Escape') {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                setRenamingId(null);
+                                setRenameDraft('');
+                              }
+                            }}
+                            aria-label="Queue name"
+                          />
+                          <button
+                            type="submit"
+                            className="pop-mini-btn"
+                            title="Save name"
+                            aria-label="Save name"
+                          >
+                            <Check size={12} color="#34d399" />
+                          </button>
+                          <button
+                            type="button"
+                            className="pop-mini-btn"
+                            onClick={() => {
+                              setRenamingId(null);
+                              setRenameDraft('');
+                            }}
+                            title="Cancel"
+                            aria-label="Cancel rename"
+                          >
+                            <X size={12} />
+                          </button>
+                        </form>
+                      );
+                    }
+
+                    return (
+                      <div key={sq.id} className={`pop-item-row ${isCurrent ? 'selected' : ''}`}>
+                        <button
+                          type="button"
+                          className="pop-item"
+                          onClick={() => {
+                            if (!isCurrent) onSwitchQueue(sq.id);
+                            queuePop.close();
+                          }}
+                        >
+                          <span className="pop-check" aria-hidden="true">
+                            {isCurrent && <Check size={13} color="#34d399" />}
+                          </span>
+                          <span className="pop-item-body">
+                            <span className="pop-item-title">{sq.name}</span>
+                            <span className="pop-item-sub mono">{subParts.join(' · ')}</span>
+                          </span>
+                        </button>
+                        <div className="pop-item-actions">
+                          <button
+                            type="button"
+                            className="pop-mini-btn"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              startRename(sq.id, sq.name);
+                            }}
+                            title="Rename queue"
+                            aria-label={`Rename ${sq.name}`}
+                          >
+                            <Pencil size={11} />
+                          </button>
+                          <button
+                            type="button"
+                            className="pop-mini-btn danger"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onDeleteQueue(sq.id);
+                              if (isCurrent) queuePop.close();
+                            }}
+                            title="Remove saved queue list (keeps video files untouched)"
+                            aria-label={`Delete queue ${sq.name}`}
+                          >
+                            <Trash2 size={11} />
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                <hr className="pop-sep" aria-hidden="true" />
+                <button
+                  type="button"
+                  className="pop-item accent"
+                  onClick={() => {
+                    onNewQueue();
+                    queuePop.close();
+                  }}
+                >
+                  <span className="pop-check" aria-hidden="true">
+                    <Plus size={13} />
+                  </span>
+                  <span className="pop-item-body">
+                    <span className="pop-item-title">New Queue</span>
+                    <span className="pop-item-sub">Opens Drop Box · keeps current queue saved</span>
+                  </span>
+                </button>
+              </div>
+            </div>
+
+            {!queue.running && (
+              <button
+                type="button"
+                className="btn btn-xs btn-ghost queue-new-btn"
+                onClick={onNewQueue}
+                title="New queue — opens empty Drop Box while keeping this queue saved"
+                aria-label="Start new queue"
+              >
+                <Plus size={13} />
+              </button>
+            )}
+          </div>
+
           <span className="badge">{formatBytes(queue.totalInputBytes)}</span>
           {queue.probingRemaining > 0 && (
             <span className="badge cyan" title="Inspecting video metadata in background">
@@ -572,8 +801,11 @@ export function QueueList({
                   : 'Click to filter completed videos'
               }
             >
-              {queue.doneCount} done
-              {queue.totalSavedBytes > 0 ? ` · −${formatBytes(queue.totalSavedBytes)}` : ''}
+              <span>
+                {queue.doneCount} done
+                {queue.totalSavedBytes > 0 ? ` · −${formatBytes(queue.totalSavedBytes)}` : ''}
+              </span>
+              {statusFilter === 'done' && <X size={10} />}
             </button>
           )}
           {queue.skippedCount > 0 && (
@@ -588,7 +820,8 @@ export function QueueList({
                   : 'Click to filter skipped videos'
               }
             >
-              {queue.skippedCount} skipped
+              <span>{queue.skippedCount} skipped</span>
+              {statusFilter === 'skipped' && <X size={10} />}
             </button>
           )}
           {queue.errorCount > 0 && (
@@ -603,7 +836,8 @@ export function QueueList({
                   : 'Click to filter failed videos'
               }
             >
-              {queue.errorCount} failed
+              <span>{queue.errorCount} failed</span>
+              {statusFilter === 'error' && <X size={10} />}
             </button>
           )}
         </div>
@@ -858,6 +1092,22 @@ export function QueueList({
               <hr className="pop-sep" aria-hidden="true" />
               <div className="pop-section-label">Queue Utilities</div>
               <div className="pop-list">
+                {queue.activeSourceFolders.length > 0 && (
+                  <button
+                    type="button"
+                    className="pop-item compact"
+                    onClick={() => {
+                      onRescanFolders();
+                      viewPop.close();
+                    }}
+                    title={`Scan ${queue.activeSourceFolders.join(', ')} for newly added videos`}
+                  >
+                    <span className="pop-check" aria-hidden="true">
+                      <RefreshCw size={12} />
+                    </span>
+                    <span className="pop-item-title">Rescan Folder for New Videos</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   className="pop-item compact"

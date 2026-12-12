@@ -22,10 +22,14 @@ use crate::ffmpeg::{
     probe_media_quick, resolve_container, should_skip_already_av1, verify_encoded_file,
 };
 use crate::models::{
-    is_video_extension, ActiveWorkerState, AfterFinishAction, AppSettings, DeleteMode, ItemStatus,
-    MediaProbe, QueueItem, QueueSnapshot, QueueSortMode, SystemProfile, WorkerProgressEvent,
+    is_video_extension, ActiveWorkerState, AfterFinishAction, AppSettings, DeleteMode,
+    EncoderConfig, ItemStatus, MediaProbe, QueueItem, QueueSnapshot, QueueSortMode,
+    SavedQueueSummary, StartupBehavior, SystemProfile, WorkerProgressEvent,
 };
-use crate::paths::{resolve_output_paths, AppPaths};
+use crate::paths::{
+    clamp_queue_name, infer_queue_name_from_inputs, now_unix_ms, resolve_output_paths,
+    summarize_queue, AppPaths, PersistedQueue, QueuesIndex,
+};
 use crate::thumbs::ThumbManager;
 use crate::win_native::{
     configure_tokio_hidden_command, execute_after_finish, free_disk_bytes, resume_process,
@@ -42,7 +46,29 @@ struct WorkerControl {
     temp_path: Option<PathBuf>,
 }
 
+struct QueueSavePacket {
+    slot: Option<(String, PersistedQueue)>,
+    delete_slot_id: Option<String>,
+    index: QueuesIndex,
+}
+
+impl QueueSavePacket {
+    fn persist(self, paths: &AppPaths) {
+        if let Some(del_id) = self.delete_slot_id {
+            paths.delete_queue_slot(&del_id);
+        }
+        if let Some((id, payload)) = self.slot {
+            let _ = paths.save_queue_slot(&id, &payload);
+        }
+        let _ = paths.save_queues_index(&self.index);
+    }
+}
+
 struct EngineInner {
+    active_queue_id: Option<String>,
+    active_queue_name: String,
+    active_source_folders: Vec<String>,
+    saved_queues: Vec<SavedQueueSummary>,
     running: bool,
     global_paused: bool,
     stopping: bool,
@@ -62,6 +88,116 @@ struct EngineInner {
     session_completed_ok: usize,
 }
 
+impl EngineInner {
+    fn sync_active_to_index(&mut self, touch_timestamp: bool) -> QueueSavePacket {
+        let mut delete_slot_id = None;
+        let mut slot = None;
+
+        if let Some(id) = self.active_queue_id.clone() {
+            if self.items.is_empty() {
+                self.saved_queues.retain(|q| q.id != id);
+                self.active_queue_id = None;
+                self.active_queue_name.clear();
+                self.active_source_folders.clear();
+                self.sort_mode = QueueSortMode::Default;
+                delete_slot_id = Some(id);
+            } else {
+                let prev_ts = self
+                    .saved_queues
+                    .iter()
+                    .find(|q| q.id == id)
+                    .map(|q| q.updated_at_ms)
+                    .unwrap_or(0);
+                let ts = if touch_timestamp || prev_ts == 0 {
+                    now_unix_ms()
+                } else {
+                    prev_ts
+                };
+                let summary = summarize_queue(
+                    &id,
+                    &self.active_queue_name,
+                    self.sort_mode,
+                    &self.active_source_folders,
+                    &self.items,
+                    ts,
+                );
+                if let Some(pos) = self.saved_queues.iter().position(|q| q.id == id) {
+                    self.saved_queues[pos] = summary;
+                } else {
+                    self.saved_queues.push(summary);
+                }
+                self.saved_queues
+                    .sort_by(|a, b| b.updated_at_ms.cmp(&a.updated_at_ms));
+
+                slot = Some((
+                    id,
+                    PersistedQueue {
+                        name: self.active_queue_name.clone(),
+                        sort_mode: self.sort_mode,
+                        source_folders: self.active_source_folders.clone(),
+                        items: self.items.clone(),
+                    },
+                ));
+            }
+        }
+
+        let index = QueuesIndex {
+            last_active_queue_id: self.active_queue_id.clone(),
+            queues: self.saved_queues.clone(),
+        };
+
+        QueueSavePacket {
+            slot,
+            delete_slot_id,
+            index,
+        }
+    }
+}
+
+fn normalize_loaded_items(
+    items: &mut Vec<QueueItem>,
+    sort_mode: QueueSortMode,
+    cfg: &EncoderConfig,
+    cache: &ProbeCache,
+) -> (u64, u64) {
+    for it in items.iter_mut() {
+        if matches!(
+            it.status,
+            ItemStatus::Probing | ItemStatus::Encoding | ItemStatus::Verifying
+        ) {
+            it.status = ItemStatus::Queued;
+        }
+        if it.probe.is_none() {
+            if let Some(hit) = cache.get(&it.input_path, it.input_size_bytes, it.mtime_ms) {
+                it.probe = Some(hit);
+            }
+        }
+    }
+    if items.len() <= 200 {
+        items.retain(|it| Path::new(&it.input_path).exists() || it.status == ItemStatus::Done);
+    }
+    let mut next_seq = items.iter().map(|i| i.added_seq).max().unwrap_or(0) + 1;
+    for it in items.iter_mut() {
+        if it.added_seq == 0 {
+            it.added_seq = next_seq;
+            next_seq += 1;
+        }
+    }
+    let mut next_finished_seq = items.iter().map(|i| i.finished_seq).max().unwrap_or(0) + 1;
+    for it in items.iter_mut() {
+        let is_fin = matches!(
+            it.status,
+            ItemStatus::Done | ItemStatus::Skipped | ItemStatus::Error | ItemStatus::Cancelled
+        );
+        if is_fin && it.finished_seq == 0 {
+            it.finished_seq = next_finished_seq;
+            next_finished_seq += 1;
+        }
+    }
+    sort_items_by_mode(items, sort_mode, cfg);
+    (next_seq, next_finished_seq)
+}
+
 pub struct EngineHandle {
     inner: Arc<Mutex<EngineInner>>,
     paths: AppPaths,
@@ -76,48 +212,89 @@ pub struct EngineHandle {
 
 impl EngineHandle {
     pub fn new(paths: AppPaths, settings: AppSettings, system: SystemProfile) -> Self {
-        // Restore queue & queue-scoped sort mode cleanly (never resurrect stuck active statuses)
-        let (mut items, mut sort_mode) = paths.load_queue_state();
-        for it in &mut items {
-            if matches!(
-                it.status,
-                ItemStatus::Probing | ItemStatus::Encoding | ItemStatus::Verifying
-            ) {
-                it.status = ItemStatus::Queued;
-            }
-        }
-        // Only perform eager disk existence checks for modest queues so startup stays instant on large libraries
-        if items.len() <= 200 {
-            items.retain(|it| Path::new(&it.input_path).exists() || it.status == ItemStatus::Done);
-        }
-        if items.is_empty() {
-            sort_mode = QueueSortMode::Default;
-        }
-        let mut next_seq = items.iter().map(|i| i.added_seq).max().unwrap_or(0) + 1;
-        for it in &mut items {
-            if it.added_seq == 0 {
-                it.added_seq = next_seq;
-                next_seq += 1;
-            }
-        }
-        let mut next_finished_seq = items.iter().map(|i| i.finished_seq).max().unwrap_or(0) + 1;
-        for it in &mut items {
-            let is_fin = matches!(
-                it.status,
-                ItemStatus::Done | ItemStatus::Skipped | ItemStatus::Error | ItemStatus::Cancelled
-            );
-            if is_fin && it.finished_seq == 0 {
-                it.finished_seq = next_finished_seq;
-                next_finished_seq += 1;
-            }
-        }
-        sort_items_by_mode(&mut items, sort_mode, &settings.config);
-
         let probe_cache = ProbeCache::load(&paths.probe_cache_file());
         let thumbs = Arc::new(ThumbManager::new(paths.thumbs_dir()));
 
+        // Load multi-queue manifest (with automatic one-time migration from legacy queue.json).
+        // Never auto-starts encoding on launch; only opens the last unfinished queue in idle state.
+        let mut index = paths.load_queues_index_or_migrate();
+        let mut active_queue_id: Option<String> = None;
+        let mut active_queue_name = String::new();
+        let mut active_source_folders: Vec<String> = Vec::new();
+        let mut items: Vec<QueueItem> = Vec::new();
+        let mut sort_mode = QueueSortMode::Default;
+        let mut next_seq = 1u64;
+        let mut next_finished_seq = 1u64;
+
+        if settings.startup_behavior == StartupBehavior::OpenUnfinished {
+            if let Some(last_id) = index.last_active_queue_id.clone() {
+                let has_unfinished = index
+                    .queues
+                    .iter()
+                    .find(|q| q.id == last_id)
+                    .map(|q| q.queued_count > 0)
+                    .unwrap_or(false);
+                if has_unfinished {
+                    if let Some(mut loaded) = paths.load_queue_slot(&last_id) {
+                        let (ns, nfs) = normalize_loaded_items(
+                            &mut loaded.items,
+                            loaded.sort_mode,
+                            &settings.config,
+                            &probe_cache,
+                        );
+                        if loaded.items.is_empty() {
+                            paths.delete_queue_slot(&last_id);
+                            index.queues.retain(|q| q.id != last_id);
+                            index.last_active_queue_id = None;
+                            let _ = paths.save_queues_index(&index);
+                        } else {
+                            let name = if loaded.name.trim().is_empty() {
+                                index
+                                    .queues
+                                    .iter()
+                                    .find(|q| q.id == last_id)
+                                    .map(|q| q.name.clone())
+                                    .unwrap_or_else(|| "Previous Queue".into())
+                            } else {
+                                loaded.name
+                            };
+                            let ts = index
+                                .queues
+                                .iter()
+                                .find(|q| q.id == last_id)
+                                .map(|q| q.updated_at_ms)
+                                .filter(|&t| t > 0)
+                                .unwrap_or_else(now_unix_ms);
+                            let summary = summarize_queue(
+                                &last_id,
+                                &name,
+                                loaded.sort_mode,
+                                &loaded.source_folders,
+                                &loaded.items,
+                                ts,
+                            );
+                            if let Some(pos) = index.queues.iter().position(|q| q.id == last_id) {
+                                index.queues[pos] = summary;
+                            }
+                            active_queue_id = Some(last_id);
+                            active_queue_name = name;
+                            active_source_folders = loaded.source_folders;
+                            items = loaded.items;
+                            sort_mode = loaded.sort_mode;
+                            next_seq = ns;
+                            next_finished_seq = nfs;
+                        }
+                    }
+                }
+            }
+        }
+
         Self {
             inner: Arc::new(Mutex::new(EngineInner {
+                active_queue_id,
+                active_queue_name,
+                active_source_folders,
+                saved_queues: index.queues,
                 running: false,
                 global_paused: false,
                 stopping: false,
@@ -145,6 +322,53 @@ impl EngineHandle {
             running_flag: Arc::new(AtomicBool::new(false)),
             close_approved: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Resumes background probing for any unprobed items in the currently open queue (e.g. after app launch).
+    pub async fn ensure_probing_started(&self, app: &AppHandle) {
+        let (to_probe, probe_gen) = {
+            let mut guard = self.inner.lock().await;
+            if guard.probing_remaining > 0 || guard.items.is_empty() {
+                return;
+            }
+            let missing: Vec<(String, PathBuf, u64, u64)> = guard
+                .items
+                .iter()
+                .filter(|it| it.probe.is_none() && it.status == ItemStatus::Queued)
+                .map(|it| {
+                    (
+                        it.id.clone(),
+                        PathBuf::from(&it.input_path),
+                        it.input_size_bytes,
+                        it.mtime_ms,
+                    )
+                })
+                .collect();
+            if missing.is_empty() {
+                return;
+            }
+            guard.probing_remaining = missing.len();
+            (missing, guard.probe_generation)
+        };
+
+        self.emit_snapshot(app).await;
+        let inner = self.inner.clone();
+        let paths = self.paths.clone();
+        let probe_cache = self.probe_cache.clone();
+        let bin_lock = self.bin_lock.clone();
+        let app_clone = app.clone();
+        tokio::spawn(async move {
+            run_background_probe(
+                to_probe,
+                probe_gen,
+                inner,
+                paths,
+                probe_cache,
+                bin_lock,
+                app_clone,
+            )
+            .await;
+        });
     }
 
     pub fn should_confirm_close(&self) -> bool {
@@ -201,9 +425,23 @@ impl EngineHandle {
     }
 
     pub async fn add_paths(&self, app: &AppHandle, raw_paths: Vec<String>) -> Result<usize, String> {
-        let collected = tokio::task::spawn_blocking(move || collect_video_files(raw_paths))
-            .await
-            .map_err(|e| format!("Scan task failed: {e}"))?;
+        let raw_for_naming = raw_paths.clone();
+        let (collected, added_dirs) = tokio::task::spawn_blocking(move || {
+            let dirs: Vec<String> = raw_paths
+                .iter()
+                .filter(|p| Path::new(p).is_dir())
+                .cloned()
+                .collect();
+            let files = collect_video_files(raw_paths);
+            (files, dirs)
+        })
+        .await
+        .map_err(|e| format!("Scan task failed: {e}"))?;
+
+        if collected.is_empty() {
+            let guard = self.inner.lock().await;
+            return Ok(guard.items.len());
+        }
 
         // Tier 0: look up instant cache hits before locking EngineInner (never nest locks!)
         let cached_lookup: Vec<(PathBuf, String, u64, u64, Option<MediaProbe>)> = {
@@ -219,13 +457,39 @@ impl EngineHandle {
         };
 
         let mut to_probe: Vec<(String, PathBuf, u64, u64)> = Vec::new();
-        let (probe_gen, total_len) = {
+        let (probe_gen, total_len, save_pkt) = {
             let mut guard = self.inner.lock().await;
-            let mut existing: std::collections::HashSet<String> = guard
-                .items
-                .iter()
-                .map(|i| i.input_path.to_ascii_lowercase())
-                .collect();
+            let mut existing: std::collections::HashSet<String> =
+                std::collections::HashSet::with_capacity(guard.items.len() * 2);
+            for i in &guard.items {
+                existing.insert(i.input_path.to_ascii_lowercase());
+                if let Some(ref op) = i.output_path {
+                    existing.insert(op.to_ascii_lowercase());
+                }
+            }
+
+            if guard.active_queue_id.is_none() {
+                let existing_names: Vec<String> =
+                    guard.saved_queues.iter().map(|q| q.name.clone()).collect();
+                let name = infer_queue_name_from_inputs(&raw_for_naming, &added_dirs, &existing_names);
+                guard.active_queue_id = Some(format!(
+                    "ql_{}",
+                    &Uuid::new_v4().simple().to_string()[..10]
+                ));
+                guard.active_queue_name = name;
+                guard.active_source_folders.clear();
+                guard.sort_mode = QueueSortMode::Default;
+            }
+
+            for dir in added_dirs {
+                let already = guard
+                    .active_source_folders
+                    .iter()
+                    .any(|d| d.eq_ignore_ascii_case(&dir));
+                if !already {
+                    guard.active_source_folders.push(dir);
+                }
+            }
 
             for (path, rel_dir, meta_len, mtime_ms, cached_probe) in cached_lookup {
                 let path_str = path.to_string_lossy().to_string();
@@ -276,9 +540,12 @@ impl EngineHandle {
             let cfg = guard.settings.config.clone();
             sort_items_by_mode(&mut guard.items, mode, &cfg);
             guard.probing_remaining = guard.probing_remaining.saturating_add(to_probe.len());
-            let _ = self.paths.save_queue_state(&guard.items, guard.sort_mode);
-            (guard.probe_generation, guard.items.len())
+            let pkt = guard.sync_active_to_index(true);
+            (guard.probe_generation, guard.items.len(), pkt)
         };
+
+        let paths_save = self.paths.clone();
+        let _ = tokio::task::spawn_blocking(move || save_pkt.persist(&paths_save)).await;
 
         self.emit_snapshot(app).await;
         self.wake_workers.notify_waiters();
@@ -307,19 +574,264 @@ impl EngineHandle {
         Ok(total_len)
     }
 
+    pub async fn new_queue(&self, app: &AppHandle) -> Result<(), String> {
+        let save_pkt = {
+            let mut guard = self.inner.lock().await;
+            if guard.running {
+                return Err("Stop active encoding before starting a new queue.".into());
+            }
+            let mut pkt = guard.sync_active_to_index(false);
+            guard.active_queue_id = None;
+            guard.active_queue_name.clear();
+            guard.active_source_folders.clear();
+            guard.items.clear();
+            guard.sort_mode = QueueSortMode::Default;
+            guard.next_seq = 1;
+            guard.next_finished_seq = 1;
+            guard.probe_generation = guard.probe_generation.wrapping_add(1);
+            guard.probing_remaining = 0;
+            pkt.index.last_active_queue_id = None;
+            pkt.index.queues = guard.saved_queues.clone();
+            pkt
+        };
+        let paths_save = self.paths.clone();
+        let _ = tokio::task::spawn_blocking(move || save_pkt.persist(&paths_save)).await;
+        self.emit_snapshot(app).await;
+        Ok(())
+    }
+
+    pub async fn switch_queue(&self, app: &AppHandle, target_id: &str) -> Result<(), String> {
+        // Flush current active queue first and verify we're not encoding
+        let (save_cur_pkt, cfg, summary_fallback_name) = {
+            let mut guard = self.inner.lock().await;
+            if guard.running {
+                return Err("Stop active encoding before switching queues.".into());
+            }
+            if guard.active_queue_id.as_deref() == Some(target_id) {
+                return Ok(());
+            }
+            let summary_name = guard
+                .saved_queues
+                .iter()
+                .find(|q| q.id == target_id)
+                .map(|q| q.name.clone())
+                .ok_or_else(|| "Saved queue not found.".to_string())?;
+            let pkt = guard.sync_active_to_index(false);
+            (pkt, guard.settings.config.clone(), summary_name)
+        };
+
+        let paths_io = self.paths.clone();
+        let target_owned = target_id.to_string();
+        let loaded_opt = tokio::task::spawn_blocking(move || {
+            save_cur_pkt.persist(&paths_io);
+            paths_io.load_queue_slot(&target_owned)
+        })
+        .await
+        .map_err(|e| format!("Failed loading saved queue: {e}"))?;
+
+        let Some(mut loaded) = loaded_opt else {
+            // Stale manifest entry whose file is gone — clean it up
+            let idx = {
+                let mut guard = self.inner.lock().await;
+                guard.saved_queues.retain(|q| q.id != target_id);
+                QueuesIndex {
+                    last_active_queue_id: guard.active_queue_id.clone(),
+                    queues: guard.saved_queues.clone(),
+                }
+            };
+            let _ = self.paths.save_queues_index(&idx);
+            self.emit_snapshot(app).await;
+            return Err("Saved queue file was missing and has been removed.".into());
+        };
+
+        // Hydrate Tier 0 probe cache hits before locking EngineInner
+        let (next_seq, next_finished_seq) = {
+            let cache = self.probe_cache.lock().await;
+            normalize_loaded_items(&mut loaded.items, loaded.sort_mode, &cfg, &cache)
+        };
+
+        let (save_next_pkt, to_probe, probe_gen) = {
+            let mut guard = self.inner.lock().await;
+            if guard.running {
+                return Err("Stop active encoding before switching queues.".into());
+            }
+            guard.probe_generation = guard.probe_generation.wrapping_add(1);
+            let name = if loaded.name.trim().is_empty() {
+                summary_fallback_name
+            } else {
+                loaded.name
+            };
+            guard.active_queue_id = Some(target_id.to_string());
+            guard.active_queue_name = name;
+            guard.active_source_folders = loaded.source_folders;
+            guard.items = loaded.items;
+            guard.sort_mode = loaded.sort_mode;
+            guard.next_seq = next_seq;
+            guard.next_finished_seq = next_finished_seq;
+
+            let missing: Vec<(String, PathBuf, u64, u64)> = guard
+                .items
+                .iter()
+                .filter(|it| it.probe.is_none() && it.status == ItemStatus::Queued)
+                .map(|it| {
+                    (
+                        it.id.clone(),
+                        PathBuf::from(&it.input_path),
+                        it.input_size_bytes,
+                        it.mtime_ms,
+                    )
+                })
+                .collect();
+            guard.probing_remaining = missing.len();
+            let pkt = guard.sync_active_to_index(true);
+            (pkt, missing, guard.probe_generation)
+        };
+
+        let paths_save = self.paths.clone();
+        let _ = tokio::task::spawn_blocking(move || save_next_pkt.persist(&paths_save)).await;
+
+        self.emit_snapshot(app).await;
+
+        if !to_probe.is_empty() {
+            let inner = self.inner.clone();
+            let paths = self.paths.clone();
+            let probe_cache = self.probe_cache.clone();
+            let bin_lock = self.bin_lock.clone();
+            let app_clone = app.clone();
+            tokio::spawn(async move {
+                run_background_probe(
+                    to_probe,
+                    probe_gen,
+                    inner,
+                    paths,
+                    probe_cache,
+                    bin_lock,
+                    app_clone,
+                )
+                .await;
+            });
+        }
+
+        Ok(())
+    }
+
+    pub async fn rename_queue(
+        &self,
+        app: &AppHandle,
+        id: &str,
+        new_name: &str,
+    ) -> Result<(), String> {
+        let cleaned = clamp_queue_name(new_name);
+        if cleaned.is_empty() {
+            return Err("Queue name cannot be empty.".into());
+        }
+
+        let (active_pkt, bg_index_and_id) = {
+            let mut guard = self.inner.lock().await;
+            let Some(summary) = guard.saved_queues.iter_mut().find(|q| q.id == id) else {
+                return Err("Saved queue not found.".into());
+            };
+            summary.name = cleaned.clone();
+            if guard.active_queue_id.as_deref() == Some(id) {
+                guard.active_queue_name = cleaned.clone();
+                (Some(guard.sync_active_to_index(false)), None)
+            } else {
+                let idx = QueuesIndex {
+                    last_active_queue_id: guard.active_queue_id.clone(),
+                    queues: guard.saved_queues.clone(),
+                };
+                (None, Some((idx, id.to_string(), cleaned)))
+            }
+        };
+
+        let paths_save = self.paths.clone();
+        if let Some(pkt) = active_pkt {
+            let _ = tokio::task::spawn_blocking(move || pkt.persist(&paths_save)).await;
+        } else if let Some((idx, bg_id, new_nm)) = bg_index_and_id {
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Some(mut loaded) = paths_save.load_queue_slot(&bg_id) {
+                    loaded.name = new_nm;
+                    let _ = paths_save.save_queue_slot(&bg_id, &loaded);
+                }
+                let _ = paths_save.save_queues_index(&idx);
+            })
+            .await;
+        }
+
+        self.emit_snapshot(app).await;
+        Ok(())
+    }
+
+    pub async fn delete_queue(&self, app: &AppHandle, id: &str) -> Result<(), String> {
+        let index = {
+            let mut guard = self.inner.lock().await;
+            let is_active = guard.active_queue_id.as_deref() == Some(id);
+            if guard.running && is_active {
+                return Err("Stop active encoding before deleting the running queue.".into());
+            }
+            guard.saved_queues.retain(|q| q.id != id);
+            if is_active {
+                guard.active_queue_id = None;
+                guard.active_queue_name.clear();
+                guard.active_source_folders.clear();
+                guard.items.clear();
+                guard.sort_mode = QueueSortMode::Default;
+                guard.next_seq = 1;
+                guard.next_finished_seq = 1;
+                guard.probe_generation = guard.probe_generation.wrapping_add(1);
+                guard.probing_remaining = 0;
+            }
+            QueuesIndex {
+                last_active_queue_id: guard.active_queue_id.clone(),
+                queues: guard.saved_queues.clone(),
+            }
+        };
+
+        let paths_save = self.paths.clone();
+        let del_id = id.to_string();
+        let _ = tokio::task::spawn_blocking(move || {
+            paths_save.delete_queue_slot(&del_id);
+            let _ = paths_save.save_queues_index(&index);
+        })
+        .await;
+
+        self.emit_snapshot(app).await;
+        Ok(())
+    }
+
+    pub async fn rescan_queue_folders(&self, app: &AppHandle) -> Result<usize, String> {
+        let (folders, before_count) = {
+            let guard = self.inner.lock().await;
+            let existing_dirs: Vec<String> = guard
+                .active_source_folders
+                .iter()
+                .filter(|d| Path::new(d).is_dir())
+                .cloned()
+                .collect();
+            (existing_dirs, guard.items.len())
+        };
+        if folders.is_empty() {
+            return Err("No source folders are linked to this queue.".into());
+        }
+        let after_count = self.add_paths(app, folders).await?;
+        Ok(after_count.saturating_sub(before_count))
+    }
+
     pub async fn sort_queue(&self, app: &AppHandle, mode: QueueSortMode) {
-        {
+        let pkt = {
             let mut guard = self.inner.lock().await;
             guard.sort_mode = mode;
             let cfg = guard.settings.config.clone();
             sort_items_by_mode(&mut guard.items, mode, &cfg);
-            let _ = self.paths.save_queue_state(&guard.items, guard.sort_mode);
-        }
+            guard.sync_active_to_index(false)
+        };
+        let paths_save = self.paths.clone();
+        let _ = tokio::task::spawn_blocking(move || pkt.persist(&paths_save)).await;
         self.emit_snapshot(app).await;
     }
 
     pub async fn remove_already_av1(&self, app: &AppHandle) -> usize {
-        let removed = {
+        let (removed, save_pkt) = {
             let mut guard = self.inner.lock().await;
             let cfg = guard.settings.config.clone();
             let before = guard.items.len();
@@ -333,14 +845,17 @@ impl EngineHandle {
                 }
             });
             let diff = before.saturating_sub(guard.items.len());
-            if guard.items.is_empty() {
-                guard.sort_mode = QueueSortMode::Default;
-            }
-            if diff > 0 {
-                let _ = self.paths.save_queue_state(&guard.items, guard.sort_mode);
-            }
-            diff
+            let pkt = if diff > 0 {
+                Some(guard.sync_active_to_index(true))
+            } else {
+                None
+            };
+            (diff, pkt)
         };
+        if let Some(pkt) = save_pkt {
+            let paths_save = self.paths.clone();
+            let _ = tokio::task::spawn_blocking(move || pkt.persist(&paths_save)).await;
+        }
         if removed > 0 {
             self.emit_snapshot(app).await;
         }
@@ -376,7 +891,7 @@ impl EngineHandle {
     }
 
     pub async fn remove_item(&self, app: &AppHandle, id: &str) -> Result<(), String> {
-        {
+        let pkt = {
             let mut guard = self.inner.lock().await;
             if let Some(it) = guard.items.iter().find(|i| i.id == id) {
                 if matches!(
@@ -387,17 +902,16 @@ impl EngineHandle {
                 }
             }
             guard.items.retain(|i| i.id != id);
-            if guard.items.is_empty() {
-                guard.sort_mode = QueueSortMode::Default;
-            }
-            let _ = self.paths.save_queue_state(&guard.items, guard.sort_mode);
-        }
+            guard.sync_active_to_index(true)
+        };
+        let paths_save = self.paths.clone();
+        let _ = tokio::task::spawn_blocking(move || pkt.persist(&paths_save)).await;
         self.emit_snapshot(app).await;
         Ok(())
     }
 
     pub async fn requeue_item(&self, app: &AppHandle, id: &str) -> Result<(), String> {
-        {
+        let pkt = {
             let mut guard = self.inner.lock().await;
             let Some(it) = guard.items.iter_mut().find(|i| i.id == id) else {
                 return Err("Item not found".into());
@@ -424,15 +938,17 @@ impl EngineHandle {
             let mode = guard.sort_mode;
             let cfg = guard.settings.config.clone();
             sort_items_by_mode(&mut guard.items, mode, &cfg);
-            let _ = self.paths.save_queue_state(&guard.items, guard.sort_mode);
-        }
+            guard.sync_active_to_index(true)
+        };
+        let paths_save = self.paths.clone();
+        let _ = tokio::task::spawn_blocking(move || pkt.persist(&paths_save)).await;
         self.emit_snapshot(app).await;
         self.wake_workers.notify_waiters();
         Ok(())
     }
 
     pub async fn clear_finished(&self, app: &AppHandle) {
-        {
+        let pkt = {
             let mut guard = self.inner.lock().await;
             guard.items.retain(|i| {
                 !matches!(
@@ -440,16 +956,15 @@ impl EngineHandle {
                     ItemStatus::Done | ItemStatus::Skipped | ItemStatus::Error | ItemStatus::Cancelled
                 )
             });
-            if guard.items.is_empty() {
-                guard.sort_mode = QueueSortMode::Default;
-            }
-            let _ = self.paths.save_queue_state(&guard.items, guard.sort_mode);
-        }
+            guard.sync_active_to_index(true)
+        };
+        let paths_save = self.paths.clone();
+        let _ = tokio::task::spawn_blocking(move || pkt.persist(&paths_save)).await;
         self.emit_snapshot(app).await;
     }
 
     pub async fn clear_all(&self, app: &AppHandle) -> Result<(), String> {
-        {
+        let pkt = {
             let mut guard = self.inner.lock().await;
             if guard.running {
                 return Err("Stop active encoding before clearing the full queue.".into());
@@ -457,9 +972,10 @@ impl EngineHandle {
             guard.items.clear();
             guard.probe_generation = guard.probe_generation.wrapping_add(1);
             guard.probing_remaining = 0;
-            guard.sort_mode = QueueSortMode::Default;
-            let _ = self.paths.save_queue_state(&guard.items, guard.sort_mode);
-        }
+            guard.sync_active_to_index(true)
+        };
+        let paths_save = self.paths.clone();
+        let _ = tokio::task::spawn_blocking(move || pkt.persist(&paths_save)).await;
         self.emit_snapshot(app).await;
         Ok(())
     }
@@ -840,6 +1356,10 @@ fn build_snapshot(guard: &EngineInner) -> QueueSnapshot {
     let (overall_pct, batch_eta_sec) = compute_progress_metrics(guard, &workers);
 
     QueueSnapshot {
+        active_queue_id: guard.active_queue_id.clone(),
+        active_queue_name: guard.active_queue_name.clone(),
+        active_source_folders: guard.active_source_folders.clone(),
+        saved_queues: guard.saved_queues.clone(),
         running: guard.running,
         paused: guard.global_paused,
         effective_concurrency: effective_concurrency(&guard.settings, &guard.system),
@@ -1210,20 +1730,17 @@ async fn run_background_probe(
             let mut cache = probe_cache.lock().await;
             cache.save_if_dirty(&paths.probe_cache_file());
         }
-        let items_to_save = {
-            let g = inner.lock().await;
+        let save_pkt = {
+            let mut g = inner.lock().await;
             if g.probe_generation == probe_gen {
-                Some((g.items.clone(), g.sort_mode))
+                Some(g.sync_active_to_index(false))
             } else {
                 None
             }
         };
-        if let Some((items, mode)) = items_to_save {
+        if let Some(pkt) = save_pkt {
             let paths_save = paths.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                let _ = paths_save.save_queue_state(&items, mode);
-            })
-            .await;
+            let _ = tokio::task::spawn_blocking(move || pkt.persist(&paths_save)).await;
         }
     }
 }
@@ -1248,10 +1765,10 @@ async fn worker_loop(
     let mut completed_any_in_loop = false;
     loop {
         // Atomically hand off from previous item directly to next queued item (zero empty-worker UI flash)
-        let (claimed, items_to_save) = {
+        let (claimed, save_pkt) = {
             let mut guard = inner.lock().await;
             let save_snapshot = if completed_any_in_loop {
-                Some((guard.items.clone(), guard.sort_mode))
+                Some(guard.sync_active_to_index(true))
             } else {
                 None
             };
@@ -1323,11 +1840,9 @@ async fn worker_loop(
             }
         };
 
-        if let Some((items_snap, mode)) = items_to_save {
+        if let Some(pkt) = save_pkt {
             let paths_save = paths.clone();
-            tokio::task::spawn_blocking(move || {
-                let _ = paths_save.save_queue_state(&items_snap, mode);
-            });
+            tokio::task::spawn_blocking(move || pkt.persist(&paths_save));
         }
 
         let Some((item, settings, system, eff_conc)) = claimed else {
@@ -1373,7 +1888,7 @@ async fn worker_loop(
     }
 
     // Worker exiting — check if last active worker
-    let finished_action = {
+    let (finished_action, final_save_pkt) = {
         let mut guard = inner.lock().await;
         guard.active_worker_tasks = guard.active_worker_tasks.saturating_sub(1);
         if guard.active_worker_tasks == 0 {
@@ -1384,9 +1899,9 @@ async fn worker_loop(
             guard.stopping = false;
             guard.stop_after_current = false;
             set_sleep_prevention(false);
-            let _ = paths.save_queue_state(&guard.items, guard.sort_mode);
+            let pkt = guard.sync_active_to_index(true);
 
-            if !was_stopped && guard.session_completed_ok > 0 {
+            let act = if !was_stopped && guard.session_completed_ok > 0 {
                 match guard.settings.after_finish {
                     AfterFinishAction::Beep => Some(AfterFinishAction::Beep),
                     AfterFinishAction::Sleep | AfterFinishAction::Shutdown => {
@@ -1397,11 +1912,17 @@ async fn worker_loop(
                 }
             } else {
                 None
-            }
+            };
+            (act, Some(pkt))
         } else {
-            None
+            (None, None)
         }
     };
+
+    if let Some(pkt) = final_save_pkt {
+        let paths_save = paths.clone();
+        let _ = tokio::task::spawn_blocking(move || pkt.persist(&paths_save)).await;
+    }
 
     if let Some(AfterFinishAction::Beep) = finished_action {
         let _ = execute_after_finish(&AfterFinishAction::Beep);

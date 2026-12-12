@@ -162,6 +162,14 @@ pub struct CustomPreset {
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
+pub enum StartupBehavior {
+    #[default]
+    OpenUnfinished,
+    DropBox,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
 pub enum QueueSortMode {
     #[default]
     Default,
@@ -221,6 +229,7 @@ pub struct AppSettings {
     pub prevent_sleep: bool,
     pub after_finish: AfterFinishAction,
     pub check_updates_on_startup: bool,
+    pub startup_behavior: StartupBehavior,
     pub list_view: ListViewPrefs,
 }
 
@@ -246,6 +255,7 @@ impl Default for AppSettings {
             prevent_sleep: true,
             after_finish: AfterFinishAction::Nothing,
             check_updates_on_startup: true,
+            startup_behavior: StartupBehavior::OpenUnfinished,
             list_view: ListViewPrefs::default(),
         }
     }
@@ -359,7 +369,31 @@ pub struct ActiveWorkerState {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct SavedQueueSummary {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub sort_mode: QueueSortMode,
+    pub total_count: usize,
+    pub queued_count: usize,
+    pub done_count: usize,
+    pub skipped_count: usize,
+    pub error_count: usize,
+    pub total_input_bytes: u64,
+    pub total_saved_bytes: i64,
+    #[serde(default)]
+    pub source_folders: Vec<String>,
+    #[serde(default)]
+    pub updated_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct QueueSnapshot {
+    pub active_queue_id: Option<String>,
+    pub active_queue_name: String,
+    pub active_source_folders: Vec<String>,
+    pub saved_queues: Vec<SavedQueueSummary>,
     pub running: bool,
     pub paused: bool,
     pub effective_concurrency: usize,

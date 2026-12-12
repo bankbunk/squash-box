@@ -66,6 +66,7 @@ const DEFAULT_DEMO_SETTINGS: AppSettings = {
   preventSleep: true,
   afterFinish: 'nothing',
   checkUpdatesOnStartup: true,
+  startupBehavior: 'open_unfinished',
   listView: { ...DEFAULT_LIST_VIEW_PREFS },
 };
 
@@ -113,6 +114,10 @@ function buildDemoBootstrap(): BootstrapPayload {
       system,
       settings: { ...DEFAULT_DEMO_SETTINGS },
       queue: {
+        activeQueueId: null,
+        activeQueueName: '',
+        activeSourceFolders: [],
+        savedQueues: [],
         running: false,
         paused: false,
         effectiveConcurrency: system.recommendedConcurrency,
@@ -415,6 +420,39 @@ function buildDemoBootstrap(): BootstrapPayload {
     system,
     settings: { ...DEFAULT_DEMO_SETTINGS },
     queue: {
+      activeQueueId: 'ql_demo_1',
+      activeQueueName: 'ASMR',
+      activeSourceFolders: ['D:\\Videos'],
+      savedQueues: [
+        {
+          id: 'ql_demo_1',
+          name: 'ASMR',
+          sortMode: 'default',
+          totalCount: items.length,
+          queuedCount: items.filter((i) => i.status === 'queued').length,
+          doneCount: 2,
+          skippedCount: 1,
+          errorCount: 0,
+          totalInputBytes: items.reduce((acc, i) => acc + i.inputSizeBytes, 0),
+          totalSavedBytes: 5_774_000_000,
+          sourceFolders: ['D:\\Videos'],
+          updatedAtMs: Date.now(),
+        },
+        {
+          id: 'ql_demo_2',
+          name: 'Quick Clips',
+          sortMode: 'most_inefficient',
+          totalCount: 4,
+          queuedCount: 4,
+          doneCount: 0,
+          skippedCount: 0,
+          errorCount: 0,
+          totalInputBytes: 1_420_000_000,
+          totalSavedBytes: 0,
+          sourceFolders: [],
+          updatedAtMs: Date.now() - 3600_000,
+        },
+      ],
       running: true,
       paused: false,
       effectiveConcurrency: system.recommendedConcurrency,
@@ -514,7 +552,12 @@ export const bridge = {
   async clearAll(): Promise<void> {
     if (!isTauriRuntime()) {
       const d = getDemo();
+      const curId = d.queue.activeQueueId;
       d.queue.items = [];
+      d.queue.activeQueueId = null;
+      d.queue.activeQueueName = '';
+      d.queue.activeSourceFolders = [];
+      if (curId) d.queue.savedQueues = d.queue.savedQueues.filter((q) => q.id !== curId);
       d.queue.totalCount = 0;
       d.queue.queuedCount = 0;
       d.queue.doneCount = 0;
@@ -525,6 +568,73 @@ export const bridge = {
       return;
     }
     return invoke('clear_all');
+  },
+
+  async newQueue(): Promise<void> {
+    if (!isTauriRuntime()) {
+      const d = getDemo();
+      d.queue.activeQueueId = null;
+      d.queue.activeQueueName = '';
+      d.queue.activeSourceFolders = [];
+      d.queue.items = [];
+      d.queue.totalCount = 0;
+      d.queue.queuedCount = 0;
+      d.queue.doneCount = 0;
+      d.queue.skippedCount = 0;
+      d.queue.errorCount = 0;
+      d.queue.sortMode = 'default';
+      emitDemoQueue();
+      return;
+    }
+    return invoke('new_queue');
+  },
+
+  async switchQueue(id: string): Promise<void> {
+    if (!isTauriRuntime()) {
+      const d = getDemo();
+      const found = d.queue.savedQueues.find((q) => q.id === id);
+      if (found) {
+        d.queue.activeQueueId = found.id;
+        d.queue.activeQueueName = found.name;
+        d.queue.sortMode = found.sortMode;
+        emitDemoQueue();
+      }
+      return;
+    }
+    return invoke('switch_queue', { id });
+  },
+
+  async renameQueue(id: string, name: string): Promise<void> {
+    if (!isTauriRuntime()) {
+      const d = getDemo();
+      const found = d.queue.savedQueues.find((q) => q.id === id);
+      if (found) found.name = name.trim() || found.name;
+      if (d.queue.activeQueueId === id && found) d.queue.activeQueueName = found.name;
+      emitDemoQueue();
+      return;
+    }
+    return invoke('rename_queue', { id, name });
+  },
+
+  async deleteQueue(id: string): Promise<void> {
+    if (!isTauriRuntime()) {
+      const d = getDemo();
+      d.queue.savedQueues = d.queue.savedQueues.filter((q) => q.id !== id);
+      if (d.queue.activeQueueId === id) {
+        d.queue.activeQueueId = null;
+        d.queue.activeQueueName = '';
+        d.queue.items = [];
+        d.queue.totalCount = 0;
+      }
+      emitDemoQueue();
+      return;
+    }
+    return invoke('delete_queue', { id });
+  },
+
+  async rescanQueueFolders(): Promise<number> {
+    if (!isTauriRuntime()) return 0;
+    return invoke<number>('rescan_queue_folders');
   },
 
   async sortQueue(mode: QueueSortMode): Promise<void> {

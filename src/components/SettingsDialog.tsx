@@ -16,6 +16,7 @@ import type {
   DeleteMode,
   FfmpegUpdateInfo,
   OutputMode,
+  StartupBehavior,
   SystemProfile,
   TaskProgressEvent,
   UpdateInfo,
@@ -346,16 +347,18 @@ export function SettingsDialog({
 
             <div className="form-grid">
               <label className="field">
-                <span className="field-label">When Queue Finishes</span>
+                <span className="field-label">On App Startup</span>
                 <select
                   className="select"
-                  value={settings.afterFinish}
-                  onChange={(e) => patch({ afterFinish: e.target.value as AfterFinishAction })}
+                  value={settings.startupBehavior ?? 'open_unfinished'}
+                  onChange={(e) => patch({ startupBehavior: e.target.value as StartupBehavior })}
                 >
-                  <option value="nothing">Do nothing</option>
-                  <option value="beep">Play notification chime</option>
-                  <option value="sleep">Sleep PC (30s confirmation countdown)</option>
-                  <option value="shutdown">Shut down PC (30s confirmation countdown)</option>
+                  <option value="open_unfinished">
+                    Open last unfinished queue (does not auto-start)
+                  </option>
+                  <option value="drop_box">
+                    Always open Drop Box (show saved queues below)
+                  </option>
                 </select>
               </label>
 
@@ -372,6 +375,22 @@ export function SettingsDialog({
                   </span>
                 </label>
               </div>
+            </div>
+
+            <div className="form-grid">
+              <label className="field">
+                <span className="field-label">When Queue Finishes</span>
+                <select
+                  className="select"
+                  value={settings.afterFinish}
+                  onChange={(e) => patch({ afterFinish: e.target.value as AfterFinishAction })}
+                >
+                  <option value="nothing">Do nothing</option>
+                  <option value="beep">Play notification chime</option>
+                  <option value="sleep">Sleep PC (30s confirmation countdown)</option>
+                  <option value="shutdown">Shut down PC (30s confirmation countdown)</option>
+                </select>
+              </label>
             </div>
           </>
         )}

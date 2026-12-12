@@ -20,7 +20,11 @@ use crate::models::{
 use crate::paths::AppPaths;
 
 #[tauri::command]
-async fn get_bootstrap(engine: State<'_, EngineHandle>) -> Result<BootstrapPayload, String> {
+async fn get_bootstrap(
+    app: AppHandle,
+    engine: State<'_, EngineHandle>,
+) -> Result<BootstrapPayload, String> {
+    engine.ensure_probing_started(&app).await;
     Ok(BootstrapPayload {
         system: engine.get_system().await,
         settings: engine.get_settings().await,
@@ -64,6 +68,47 @@ async fn clear_finished(app: AppHandle, engine: State<'_, EngineHandle>) -> Resu
 #[tauri::command]
 async fn clear_all(app: AppHandle, engine: State<'_, EngineHandle>) -> Result<(), String> {
     engine.clear_all(&app).await
+}
+
+#[tauri::command]
+async fn new_queue(app: AppHandle, engine: State<'_, EngineHandle>) -> Result<(), String> {
+    engine.new_queue(&app).await
+}
+
+#[tauri::command]
+async fn switch_queue(
+    app: AppHandle,
+    engine: State<'_, EngineHandle>,
+    id: String,
+) -> Result<(), String> {
+    engine.switch_queue(&app, &id).await
+}
+
+#[tauri::command]
+async fn rename_queue(
+    app: AppHandle,
+    engine: State<'_, EngineHandle>,
+    id: String,
+    name: String,
+) -> Result<(), String> {
+    engine.rename_queue(&app, &id, &name).await
+}
+
+#[tauri::command]
+async fn delete_queue(
+    app: AppHandle,
+    engine: State<'_, EngineHandle>,
+    id: String,
+) -> Result<(), String> {
+    engine.delete_queue(&app, &id).await
+}
+
+#[tauri::command]
+async fn rescan_queue_folders(
+    app: AppHandle,
+    engine: State<'_, EngineHandle>,
+) -> Result<usize, String> {
+    engine.rescan_queue_folders(&app).await
 }
 
 #[tauri::command]
@@ -282,6 +327,11 @@ pub fn run() {
             requeue_item,
             clear_finished,
             clear_all,
+            new_queue,
+            switch_queue,
+            rename_queue,
+            delete_queue,
+            rescan_queue_folders,
             sort_queue,
             remove_already_av1,
             get_thumbnail,

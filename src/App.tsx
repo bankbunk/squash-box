@@ -238,6 +238,7 @@ export function App() {
         customPresets: data.settings.customPresets ?? [],
         activeCustomPresetId: data.settings.activeCustomPresetId ?? null,
         preserveTimestamps: data.settings.preserveTimestamps ?? false,
+        startupBehavior: data.settings.startupBehavior ?? 'open_unfinished',
         listView: { ...DEFAULT_LIST_VIEW_PREFS, ...(data.settings.listView ?? {}) },
       });
       setQueue(data.queue);
@@ -439,6 +440,35 @@ export function App() {
     const dir = await bridge.pickFolder('Select folder containing videos');
     if (dir) {
       await bridge.addPaths([dir]).catch((e) => pushToast(String(e), 'err'));
+    }
+  };
+
+  const handleNewQueue = () => {
+    bridge.newQueue().catch((e) => pushToast(String(e), 'err'));
+  };
+
+  const handleSwitchQueue = (id: string) => {
+    bridge.switchQueue(id).catch((e) => pushToast(String(e), 'err'));
+  };
+
+  const handleRenameQueue = (id: string, name: string) => {
+    bridge.renameQueue(id, name).catch((e) => pushToast(String(e), 'err'));
+  };
+
+  const handleDeleteQueue = (id: string) => {
+    bridge.deleteQueue(id).catch((e) => pushToast(String(e), 'err'));
+  };
+
+  const handleRescanFolders = async () => {
+    try {
+      const added = await bridge.rescanQueueFolders();
+      pushToast(
+        added > 0
+          ? `Added ${added} new video${added === 1 ? '' : 's'} from source folder.`
+          : 'Folder is up to date — no new videos found.',
+      );
+    } catch (e) {
+      pushToast(String(e), 'err');
     }
   };
 
@@ -692,6 +722,8 @@ export function App() {
           onToggleWorkerPause={(wid) => bridge.toggleWorkerPause(wid)}
           onSkipWorker={(wid) => bridge.skipWorker(wid)}
           onPlay={handlePlayFile}
+          onSwitchQueue={handleSwitchQueue}
+          onDeleteQueue={handleDeleteQueue}
         />
 
         <QueueList
@@ -710,15 +742,26 @@ export function App() {
           onAddFiles={handleAddFiles}
           onClearFinished={() => bridge.clearFinished()}
           onClearAll={() => bridge.clearAll().catch((e) => pushToast(String(e), 'err'))}
+          onNewQueue={handleNewQueue}
+          onSwitchQueue={handleSwitchQueue}
+          onRenameQueue={handleRenameQueue}
+          onDeleteQueue={handleDeleteQueue}
+          onRescanFolders={handleRescanFolders}
         />
       </main>
 
       {dragging && (
         <div className="drag-overlay">
           <Upload size={34} color="#34d399" />
-          <div className="drag-overlay-text">Drop videos or folders to queue</div>
+          <div className="drag-overlay-text">
+            {queue.activeQueueName
+              ? `Drop to add to “${queue.activeQueueName}”`
+              : 'Drop videos or folders to start a new queue'}
+          </div>
           <div className="drag-overlay-sub">
-            Nested folders are scanned automatically · Already-queued files are deduplicated
+            {queue.activeQueueName
+              ? 'Nested folders scan automatically · Click + beside the queue name first for a separate list'
+              : 'Nested folders are scanned automatically · Existing saved queues stay untouched'}
           </div>
         </div>
       )}
