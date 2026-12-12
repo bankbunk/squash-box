@@ -1,7 +1,7 @@
 {
   "name": "squash-box",
   "private": true,
-  "version": "1.1.1",
+  "version": "1.1.2",
   "description": "Portable desktop video compressor powered by SVT-AV1-Essential v4 and Rust",
   "type": "module",
   "scripts": {

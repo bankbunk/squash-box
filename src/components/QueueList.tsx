@@ -170,6 +170,14 @@ const QueueRow = memo(function QueueRow({
     item.status === 'verifying';
   const targetPath =
     item.status === 'done' && item.outputPath ? item.outputPath : item.inputPath;
+  const outputFileName =
+    item.status === 'done' && item.outputPath
+      ? item.outputPath.split(/[/\\]/).pop() || item.fileName
+      : item.fileName;
+  const displayName = outputFileName;
+  const renamedOnOutput =
+    item.status === 'done' &&
+    outputFileName.toLowerCase() !== item.fileName.toLowerCase();
 
   const specParts: string[] = [];
   if (item.probe?.videoCodec) specParts.push(item.probe.videoCodec.toUpperCase());
@@ -180,6 +188,13 @@ const QueueRow = memo(function QueueRow({
     specParts.push(formatBitrate(item.probe.bitrateKbps));
   }
   if (item.status !== 'done') specParts.push(formatBytes(item.inputSizeBytes));
+  if (renamedOnOutput) {
+    const srcExt = item.fileName.split('.').pop()?.toLowerCase();
+    const outExt = outputFileName.split('.').pop()?.toLowerCase();
+    if (srcExt && outExt && srcExt !== outExt) {
+      specParts.push(`.${srcExt} → .${outExt}`);
+    }
+  }
 
   const inlineDirInSub =
     listView.showFolderPath &&
@@ -261,17 +276,20 @@ const QueueRow = memo(function QueueRow({
         )}
         <div className="q-info">
           {listView.showThumbnails ? (
-            <span className="q-name" title={targetPath}>
-              {item.fileName}
+            <span
+              className="q-name"
+              title={renamedOnOutput ? `${targetPath}\nOriginal: ${item.fileName}` : targetPath}
+            >
+              {displayName}
             </span>
           ) : (
             <button
               type="button"
               className="q-name q-name-btn"
               onClick={() => onPlay(targetPath)}
-              title={`Play video in default player\n${targetPath}`}
+              title={`Play video in default player\n${targetPath}${renamedOnOutput ? `\nOriginal: ${item.fileName}` : ''}`}
             >
-              {item.fileName}
+              {displayName}
             </button>
           )}
           <span className={subClass} title={subText}>

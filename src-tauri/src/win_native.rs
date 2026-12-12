@@ -50,36 +50,30 @@ pub fn configure_tokio_hidden_command(
     }
 }
 
-pub fn reveal_in_explorer(path: &Path) -> Result<(), String> {
-    #[cfg(windows)]
-    {
-        let mut cmd = Command::new("explorer.exe");
-        if path.is_dir() {
-            cmd.arg(path);
-        } else {
-            cmd.arg(format!("/select,{}", path.display()));
-        }
-        cmd.spawn()
-            .map_err(|e| format!("Failed opening Explorer: {e}"))?;
-        Ok(())
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = path;
-        Ok(())
+fn normalize_win_shell_path(path: &Path) -> String {
+    let s = path.to_string_lossy().replace('/', "\\");
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        s
     }
 }
 
-pub fn open_with_default_app(path: &Path) -> Result<(), String> {
-    if !path.is_file() {
-        return Err("Video file no longer exists on disk.".into());
-    }
-    #[cfg(windows)]
+#[cfg(windows)]
+fn to_wide_null(s: &str) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    let mut wide: Vec<u16> = std::ffi::OsStr::new(s).encode_wide().collect();
+    wide.push(0);
+    wide
+}
+
+#[cfg(windows)]
+fn shell_open_path_win(path_str: &str) -> Result<(), String> {
     unsafe {
-        use std::os::windows::ffi::OsStrExt;
-        let op: Vec<u16> = "open\0".encode_utf16().collect();
-        let mut target: Vec<u16> = path.as_os_str().encode_wide().collect();
-        target.push(0);
+        let op = to_wide_null("open");
+        let target = to_wide_null(path_str);
         let res = win_ffi::ShellExecuteW(
             std::ptr::null_mut(),
             op.as_ptr(),
@@ -89,13 +83,114 @@ pub fn open_with_default_app(path: &Path) -> Result<(), String> {
             1, // SW_SHOWNORMAL
         );
         if res <= 32 {
-            return Err(format!("Could not open file in default player (code {res})."));
+            return Err(format!("Windows ShellExecute failed (code {res})."));
         }
         Ok(())
+    }
+}
+
+#[cfg(windows)]
+fn sh_open_folder_and_select_win(file_path: &str) -> Result<(), String> {
+    let owned = file_path.to_string();
+    // Run COM STA on a dedicated OS thread so we never conflict with Tokio/WebView2's MTA apartment
+    std::thread::spawn(move || unsafe {
+        let hr_init = win_ffi::CoInitializeEx(std::ptr::null_mut(), win_ffi::COINIT_APARTMENTTHREADED);
+        let need_uninit = hr_init >= 0;
+
+        let wide = to_wide_null(&owned);
+        let mut full_pidl: *mut core::ffi::c_void = std::ptr::null_mut();
+        let hr_parse = win_ffi::SHParseDisplayName(
+            wide.as_ptr(),
+            std::ptr::null_mut(),
+            &mut full_pidl,
+            0,
+            std::ptr::null_mut(),
+        );
+
+        let result = if hr_parse >= 0 && !full_pidl.is_null() {
+            let parent_pidl = win_ffi::ILClone(full_pidl);
+            let child_pidl = win_ffi::ILFindLastID(full_pidl);
+            let hr_open = if !parent_pidl.is_null()
+                && !child_pidl.is_null()
+                && win_ffi::ILRemoveLastID(parent_pidl) != 0
+            {
+                let items = [child_pidl];
+                win_ffi::SHOpenFolderAndSelectItems(parent_pidl, 1, items.as_ptr(), 0)
+            } else {
+                win_ffi::SHOpenFolderAndSelectItems(full_pidl, 0, std::ptr::null(), 0)
+            };
+            if !parent_pidl.is_null() {
+                win_ffi::ILFree(parent_pidl);
+            }
+            win_ffi::ILFree(full_pidl);
+            if hr_open >= 0 {
+                Ok(())
+            } else {
+                Err(format!("SHOpenFolderAndSelectItems failed (0x{:08x})", hr_open as u32))
+            }
+        } else {
+            Err(format!("SHParseDisplayName failed (0x{:08x})", hr_parse as u32))
+        };
+
+        if need_uninit {
+            win_ffi::CoUninitialize();
+        }
+        result
+    })
+    .join()
+    .map_err(|_| "Explorer helper thread panicked.".to_string())?
+}
+
+pub fn reveal_in_explorer(path: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let norm = normalize_win_shell_path(path);
+        let p = Path::new(&norm);
+
+        if p.is_dir() {
+            return shell_open_path_win(&norm);
+        }
+
+        if p.is_file() {
+            if sh_open_folder_and_select_win(&norm).is_ok() {
+                return Ok(());
+            }
+            // Fallback using raw_arg so `/select,` stays outside quotes (preventing Documents fallback)
+            let mut cmd = Command::new("explorer.exe");
+            cmd.raw_arg(format!("/select,\"{}\"", norm.replace('"', "")));
+            cmd.spawn()
+                .map_err(|e| format!("Failed opening Explorer: {e}"))?;
+            return Ok(());
+        }
+
+        if let Some(parent) = p.parent() {
+            if parent.is_dir() {
+                return shell_open_path_win(&normalize_win_shell_path(parent));
+            }
+        }
+
+        Err("File and parent folder no longer exist on disk.".into())
     }
     #[cfg(not(windows))]
     {
         let _ = path;
+        Ok(())
+    }
+}
+
+pub fn open_with_default_app(path: &Path) -> Result<(), String> {
+    let norm = normalize_win_shell_path(path);
+    if !Path::new(&norm).is_file() {
+        return Err("Video file no longer exists on disk.".into());
+    }
+    #[cfg(windows)]
+    {
+        shell_open_path_win(&norm)
+            .map_err(|e| format!("Could not open file in default player ({e})"))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = norm;
         Ok(())
     }
 }
@@ -115,6 +210,7 @@ mod win_ffi {
 
     pub const ES_CONTINUOUS: u32 = 0x8000_0000;
     pub const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
+    pub const COINIT_APARTMENTTHREADED: u32 = 0x2;
 
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
@@ -190,6 +286,12 @@ mod win_ffi {
         pub fn MessageBeep(u_type: u32) -> i32;
     }
 
+    #[link(name = "ole32")]
+    extern "system" {
+        pub fn CoInitializeEx(pv_reserved: *mut c_void, dw_co_init: u32) -> i32;
+        pub fn CoUninitialize();
+    }
+
     #[link(name = "shell32")]
     extern "system" {
         pub fn ShellExecuteW(
@@ -200,6 +302,23 @@ mod win_ffi {
             lp_directory: *const u16,
             n_show_cmd: i32,
         ) -> isize;
+        pub fn SHParseDisplayName(
+            psz_name: *const u16,
+            pbc: *mut c_void,
+            ppidl: *mut *mut c_void,
+            sfgao_in: u32,
+            psfgao_out: *mut u32,
+        ) -> i32;
+        pub fn SHOpenFolderAndSelectItems(
+            pidl_folder: *const c_void,
+            cidl: u32,
+            apidl: *const *const c_void,
+            dw_flags: u32,
+        ) -> i32;
+        pub fn ILClone(pidl: *const c_void) -> *mut c_void;
+        pub fn ILFindLastID(pidl: *const c_void) -> *const c_void;
+        pub fn ILRemoveLastID(pidl: *mut c_void) -> i32;
+        pub fn ILFree(pidl: *mut c_void);
     }
 }
 
@@ -471,5 +590,17 @@ mod tests {
     fn job_guard_creates_valid_object() {
         let g = JobGuard::new();
         assert!(!g.handle.is_null());
+    }
+
+    #[test]
+    fn normalizes_win_shell_paths_cleanly() {
+        assert_eq!(
+            normalize_win_shell_path(Path::new(r"\\?\I:\Dream Box\ASMR\clip #1, test.mp4")),
+            r"I:\Dream Box\ASMR\clip #1, test.mp4"
+        );
+        assert_eq!(
+            normalize_win_shell_path(Path::new(r"\\?\UNC\nas\media\a/b.mp4")),
+            r"\\nas\media\a\b.mp4"
+        );
     }
 }
