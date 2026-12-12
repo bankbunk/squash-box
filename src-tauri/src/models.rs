@@ -47,7 +47,7 @@ pub enum AfterFinishAction {
     Shutdown,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct EncoderConfig {
     pub video_codec: String,     // "libsvtav1" | "libx265" | "none"
@@ -152,10 +152,59 @@ impl EncoderConfig {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomPreset {
+    pub id: String,
+    pub name: String,
+    pub config: EncoderConfig,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum QueueSortMode {
+    #[default]
+    Default,
+    MostInefficient,
+    MostSavings,
+    QuickWins,
+    OldestCodecs,
+    LargestSize,
+    SmallestSize,
+    HighestBitrate,
+    LongestDuration,
+    ShortestDuration,
+    NameAsc,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ListViewPrefs {
+    pub density: String, // "compact" | "normal" | "tall" | "xl"
+    pub show_thumbnails: bool,
+    pub show_folder_path: bool,
+    pub show_efficiency: bool,
+    pub show_active_thumb: bool,
+}
+
+impl Default for ListViewPrefs {
+    fn default() -> Self {
+        Self {
+            density: "normal".into(),
+            show_thumbnails: true,
+            show_folder_path: false,
+            show_efficiency: true,
+            show_active_thumb: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AppSettings {
     pub preset_id: PresetId,
+    pub active_custom_preset_id: Option<String>,
+    pub custom_presets: Vec<CustomPreset>,
     pub config: EncoderConfig,
     pub output_mode: OutputMode,
     pub subfolder_name: String,
@@ -164,6 +213,7 @@ pub struct AppSettings {
     pub filename_suffix: String,
     pub delete_original_after_verify: bool,
     pub delete_mode: DeleteMode,
+    pub preserve_timestamps: bool,
     pub never_inflate: bool,
     pub skip_already_av1: bool,
     pub concurrency_mode: String, // "auto" | "1" | "2" | "3" | "4"
@@ -171,12 +221,15 @@ pub struct AppSettings {
     pub prevent_sleep: bool,
     pub after_finish: AfterFinishAction,
     pub check_updates_on_startup: bool,
+    pub list_view: ListViewPrefs,
 }
 
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
             preset_id: PresetId::Av1Essential,
+            active_custom_preset_id: None,
+            custom_presets: Vec::new(),
             config: EncoderConfig::for_preset(&PresetId::Av1Essential),
             output_mode: OutputMode::SameFolder,
             subfolder_name: "Squashed".into(),
@@ -185,6 +238,7 @@ impl Default for AppSettings {
             filename_suffix: " [AV1]".into(),
             delete_original_after_verify: false,
             delete_mode: DeleteMode::RecycleBin,
+            preserve_timestamps: false,
             never_inflate: true,
             skip_already_av1: true,
             concurrency_mode: "auto".into(),
@@ -192,6 +246,7 @@ impl Default for AppSettings {
             prevent_sleep: true,
             after_finish: AfterFinishAction::Nothing,
             check_updates_on_startup: true,
+            list_view: ListViewPrefs::default(),
         }
     }
 }
@@ -234,6 +289,8 @@ pub struct MediaProbe {
     pub audio_bitrate_kbps: u32,
     pub text_subtitle_indices: Vec<usize>,
     pub encoded_by_squash: bool,
+    #[serde(default)]
+    pub fast_probe: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -268,6 +325,10 @@ pub struct QueueItem {
     pub original_deleted: bool,
     #[serde(default)]
     pub force_encode: bool,
+    #[serde(default)]
+    pub added_seq: u64,
+    #[serde(default)]
+    pub mtime_ms: u64,
     pub note: Option<String>,
     pub error: Option<String>,
 }
@@ -312,6 +373,18 @@ pub struct QueueSnapshot {
     pub total_saved_bytes: i64,
     pub batch_eta_sec: Option<u64>,
     pub pending_power_action: Option<AfterFinishAction>,
+    pub sort_mode: QueueSortMode,
+    pub probing_remaining: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkerProgressEvent {
+    pub running: bool,
+    pub paused: bool,
+    pub workers: Vec<ActiveWorkerState>,
+    pub overall_pct: f64,
+    pub batch_eta_sec: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

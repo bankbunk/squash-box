@@ -183,10 +183,22 @@ pub fn resolve_audio_plan(
 }
 
 pub fn probe_media(ffprobe_bin: &Path, file_path: &Path) -> Result<MediaProbe, String> {
+    probe_media_inner(ffprobe_bin, file_path, false)
+}
+
+/// Faster `ffprobe` invocation for background queue scanning of non-MP4 files.
+/// Limits probe window (`analyzeduration`/`probesize`) so MKV/TS/WebM inspect ~3× faster.
+pub fn probe_media_quick(ffprobe_bin: &Path, file_path: &Path) -> Result<MediaProbe, String> {
+    probe_media_inner(ffprobe_bin, file_path, true)
+}
+
+fn probe_media_inner(ffprobe_bin: &Path, file_path: &Path, quick: bool) -> Result<MediaProbe, String> {
     let mut cmd = Command::new(ffprobe_bin);
+    cmd.args(["-v", "quiet"]);
+    if quick {
+        cmd.args(["-analyzeduration", "150000", "-probesize", "524288"]);
+    }
     cmd.args([
-        "-v",
-        "quiet",
         "-print_format",
         "json",
         "-show_format",
@@ -274,6 +286,7 @@ pub fn probe_media(ffprobe_bin: &Path, file_path: &Path) -> Result<MediaProbe, S
         has_audio: a_stream.is_some(),
         text_subtitle_indices,
         encoded_by_squash,
+        fast_probe: quick,
         ..Default::default()
     };
 
@@ -703,6 +716,7 @@ mod tests {
             audio_bitrate_kbps: 192,
             text_subtitle_indices: vec![],
             encoded_by_squash: false,
+            fast_probe: false,
         }
     }
 

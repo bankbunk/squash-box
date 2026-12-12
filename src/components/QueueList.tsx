@@ -1,18 +1,48 @@
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
+  ArrowUpDown,
+  Check,
   CheckCircle2,
   Clock,
+  Film,
+  Folder,
   FolderOpen,
+  MoreVertical,
   RotateCcw,
+  Search,
   SkipForward,
+  Sparkles,
   Trash2,
   X,
 } from 'lucide-react';
-import { formatBytes, formatDuration } from '../lib/format';
-import type { QueueItem, QueueSnapshot } from '../types';
+import {
+  computeEfficiencyJs,
+  formatBitrate,
+  formatBytes,
+  formatDuration,
+} from '../lib/format';
+import { getCachedThumb, requestThumb } from '../lib/thumbCache';
+import { useAnchoredPopover } from '../lib/useAnchoredPopover';
+import {
+  SORT_OPTIONS,
+  type EncoderConfig,
+  type ListViewPrefs,
+  type QueueItem,
+  type QueueSnapshot,
+  type QueueSortMode,
+  type RowDensity,
+} from '../types';
 
 interface QueueListProps {
   queue: QueueSnapshot;
+  config: EncoderConfig;
+  listView: ListViewPrefs;
+  thumbEpoch: number;
+  onChangeListView: (patch: Partial<ListViewPrefs>) => void;
+  onSort: (mode: QueueSortMode) => void;
+  onRemoveAlreadyAv1: () => void;
+  onClearThumbCache: () => void;
   onRemove: (id: string) => void;
   onRequeue: (id: string) => void;
   onReveal: (path: string) => void;
@@ -20,6 +50,15 @@ interface QueueListProps {
   onClearFinished: () => void;
   onClearAll: () => void;
 }
+
+const ROW_HEIGHTS: Record<RowDensity, number> = {
+  compact: 46,
+  normal: 58,
+  tall: 76,
+  xl: 96,
+};
+
+const OVERSCAN = 6;
 
 function StatusGlyph({ status }: { status: QueueItem['status'] }) {
   switch (status) {
@@ -39,8 +78,266 @@ function StatusGlyph({ status }: { status: QueueItem['status'] }) {
   }
 }
 
+function RowThumbnail({
+  item,
+  density,
+  thumbEpoch,
+}: {
+  item: QueueItem;
+  density: RowDensity;
+  thumbEpoch: number;
+}) {
+  const thumbKey = `${thumbEpoch}:${item.id}:${item.status === 'done' ? 'd' : 'q'}:${item.outputSizeBytes ?? item.inputSizeBytes}`;
+  const [src, setSrc] = useState<string | null | undefined>(() => getCachedThumb(thumbKey));
+
+  useEffect(() => {
+    const cached = getCachedThumb(thumbKey);
+    if (cached !== undefined) {
+      setSrc(cached);
+      return;
+    }
+    setSrc(undefined);
+
+    let alive = true;
+    let cancelReq: (() => void) | null = null;
+    // Brief settle delay so fast scroll-wheel sweeps never spawn ffmpeg for rows flashing past
+    const timer = window.setTimeout(() => {
+      if (!alive) return;
+      cancelReq = requestThumb(thumbKey, item.id, (url) => {
+        if (alive) setSrc(url);
+      });
+    }, 35);
+
+    return () => {
+      alive = false;
+      window.clearTimeout(timer);
+      if (cancelReq) cancelReq();
+    };
+  }, [thumbKey, item.id]);
+
+  return (
+    <div className={`q-thumb ${density}`} aria-hidden="true">
+      {src ? (
+        <img src={src} alt="" decoding="async" draggable={false} />
+      ) : (
+        <Film size={density === 'compact' ? 12 : 14} className="q-thumb-ph" />
+      )}
+    </div>
+  );
+}
+
+interface QueueRowProps {
+  item: QueueItem;
+  config: EncoderConfig;
+  sortMode: QueueSortMode;
+  listView: ListViewPrefs;
+  thumbEpoch: number;
+  rowHeight: number;
+  onRemove: (id: string) => void;
+  onRequeue: (id: string) => void;
+  onReveal: (path: string) => void;
+}
+
+const QueueRow = memo(function QueueRow({
+  item,
+  config,
+  sortMode,
+  listView,
+  thumbEpoch,
+  rowHeight,
+  onRemove,
+  onRequeue,
+  onReveal,
+}: QueueRowProps) {
+  const isActive =
+    item.status === 'encoding' ||
+    item.status === 'probing' ||
+    item.status === 'verifying';
+
+  const specParts: string[] = [];
+  if (item.probe?.videoCodec) specParts.push(item.probe.videoCodec.toUpperCase());
+  if (item.probe?.height) specParts.push(`${item.probe.height}p`);
+  if (item.probe?.fps) specParts.push(`${Math.round(item.probe.fps)}fps`);
+  if (item.probe?.durationSec) specParts.push(formatDuration(item.probe.durationSec));
+  if (listView.showEfficiency && item.probe?.bitrateKbps && item.status !== 'done') {
+    specParts.push(formatBitrate(item.probe.bitrateKbps));
+  }
+  if (item.status !== 'done') specParts.push(formatBytes(item.inputSizeBytes));
+
+  const inlineDirInSub =
+    listView.showFolderPath &&
+    item.relativeDir &&
+    (listView.density === 'compact' || listView.density === 'normal');
+  const separateDirLine =
+    listView.showFolderPath &&
+    item.relativeDir &&
+    (listView.density === 'tall' || listView.density === 'xl');
+
+  const baseSpec = specParts.join(' · ');
+  const subText = item.error
+    ? item.error
+    : item.note
+      ? item.note
+      : inlineDirInSub
+        ? `${baseSpec}${baseSpec ? ' · ' : ''}${item.relativeDir}`
+        : baseSpec || item.inputPath;
+  const subClass = item.error ? 'q-sub err' : item.note ? 'q-sub warn' : 'q-sub';
+
+  // Efficiency badge for queued probed items
+  let effBadge: { text: string; cls: string; title: string } | null = null;
+  if (listView.showEfficiency && item.status === 'queued' && item.probe) {
+    const eff = computeEfficiencyJs(item.probe, config);
+    if (eff.isAlreadyAv1) {
+      effBadge = {
+        text: 'AV1',
+        cls: 'badge',
+        title: 'Already compact AV1 — will auto-skip if enabled',
+      };
+    } else if (
+      (sortMode === 'most_inefficient' || sortMode === 'oldest_codecs') &&
+      eff.bloatRatio >= 1.3
+    ) {
+      const cls =
+        eff.bloatRatio >= 4.0
+          ? 'badge rose'
+          : eff.bloatRatio >= 2.2
+            ? 'badge amber'
+            : 'badge';
+      effBadge = {
+        text: `${eff.bloatRatio.toFixed(1)}× bloat`,
+        cls,
+        title: `~${eff.bloatRatio.toFixed(1)}× bitrate vs target AV1${
+          eff.estSavableBytes > 5_000_000 ? ` · est. −${formatBytes(eff.estSavableBytes)}` : ''
+        }`,
+      };
+    } else if (eff.estSavableBytes >= 20_000_000) {
+      effBadge = {
+        text: `~−${formatBytes(eff.estSavableBytes)}`,
+        cls: eff.bloatRatio >= 3.0 ? 'badge amber' : 'badge green',
+        title: `Estimated savings ~${formatBytes(eff.estSavableBytes)} (${eff.bloatRatio.toFixed(1)}× bloat)`,
+      };
+    } else if (eff.bloatRatio >= 2.5) {
+      effBadge = {
+        text: `${eff.bloatRatio.toFixed(1)}×`,
+        cls: 'badge amber',
+        title: `High bitrate per pixel (${eff.bloatRatio.toFixed(1)}× vs target AV1)`,
+      };
+    }
+  }
+
+  return (
+    <div
+      className={`q-row density-${listView.density} ${isActive ? 'active' : ''}`}
+      style={{ height: rowHeight }}
+    >
+      <div className="q-left">
+        <span className="q-status-slot">
+          <StatusGlyph status={item.status} />
+        </span>
+        {listView.showThumbnails && (
+          <RowThumbnail item={item} density={listView.density} thumbEpoch={thumbEpoch} />
+        )}
+        <div className="q-info">
+          <span className="q-name" title={item.inputPath}>
+            {item.fileName}
+          </span>
+          <span className={subClass} title={subText}>
+            {subText}
+          </span>
+          {separateDirLine && (
+            <span className="q-dir" title={item.relativeDir}>
+              <Folder size={10} />
+              <span>{item.relativeDir}</span>
+            </span>
+          )}
+        </div>
+      </div>
+
+      <div className="q-right">
+        {effBadge && (
+          <span className={effBadge.cls} title={effBadge.title}>
+            {effBadge.text}
+          </span>
+        )}
+
+        {item.status === 'done' && item.outputSizeBytes != null && (
+          <>
+            <span className="q-sizes">
+              {formatBytes(item.inputSizeBytes)} → {formatBytes(item.outputSizeBytes)}
+            </span>
+            {item.savedPct != null && item.savedPct > 0 && (
+              <span className="badge green">−{item.savedPct.toFixed(1)}%</span>
+            )}
+            {item.originalDeleted && (
+              <span className="badge" title="Original verified and replaced cleanly">
+                <Trash2 size={10} />
+              </span>
+            )}
+            {item.outputPath && (
+              <button
+                type="button"
+                className="btn btn-xs btn-ghost"
+                onClick={() => onReveal(item.outputPath!)}
+                title="Show compressed file in Explorer"
+                aria-label="Show in Explorer"
+              >
+                <FolderOpen size={13} />
+              </button>
+            )}
+          </>
+        )}
+
+        {isActive && (
+          <span className="badge cyan">
+            {item.status === 'verifying'
+              ? 'Verifying'
+              : item.status === 'probing'
+                ? 'Probing'
+                : 'Encoding'}
+          </span>
+        )}
+
+        {(item.status === 'error' || item.status === 'skipped' || item.status === 'cancelled') && (
+          <button
+            type="button"
+            className="btn btn-xs"
+            onClick={() => onRequeue(item.id)}
+            title={
+              item.status === 'skipped'
+                ? 'Force compress this file anyway'
+                : 'Retry this video'
+            }
+          >
+            <RotateCcw size={11} />
+            <span>{item.status === 'skipped' ? 'Force' : 'Retry'}</span>
+          </button>
+        )}
+
+        {!isActive && (
+          <button
+            type="button"
+            className="btn btn-xs btn-ghost q-remove-btn"
+            onClick={() => onRemove(item.id)}
+            title="Remove from queue"
+            aria-label="Remove item"
+          >
+            <X size={13} />
+          </button>
+        )}
+      </div>
+    </div>
+  );
+});
+
 export function QueueList({
   queue,
+  config,
+  listView,
+  thumbEpoch,
+  onChangeListView,
+  onSort,
+  onRemoveAlreadyAv1,
+  onClearThumbCache,
   onRemove,
   onRequeue,
   onReveal,
@@ -48,16 +345,128 @@ export function QueueList({
   onClearFinished,
   onClearAll,
 }: QueueListProps) {
+  const sortPop = useAnchoredPopover({ align: 'end' });
+  const viewPop = useAnchoredPopover({ align: 'end' });
+
+  const scrollerRef = useRef<HTMLDivElement>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  const [scrollTop, setScrollTop] = useState(0);
+  const [viewportHeight, setViewportHeight] = useState(360);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [statusAnnouncement, setStatusAnnouncement] = useState('');
+  const rafRef = useRef<number | null>(null);
+
+  const rowHeight = ROW_HEIGHTS[listView.density] ?? ROW_HEIGHTS.normal;
+
+  useEffect(() => {
+    const el = scrollerRef.current;
+    if (!el) return;
+    setViewportHeight(el.clientHeight || 360);
+    const ro = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        setViewportHeight(entry.contentRect.height || 360);
+      }
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [queue.totalCount > 0]);
+
+  useEffect(() => {
+    return () => {
+      if (rafRef.current != null) cancelAnimationFrame(rafRef.current);
+    };
+  }, []);
+
+  const handleScroll = useCallback(() => {
+    if (rafRef.current != null) return;
+    rafRef.current = requestAnimationFrame(() => {
+      rafRef.current = null;
+      if (scrollerRef.current) {
+        setScrollTop(scrollerRef.current.scrollTop);
+      }
+    });
+  }, []);
+
+  const filteredItems = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return queue.items;
+    return queue.items.filter(
+      (it) =>
+        it.fileName.toLowerCase().includes(q) ||
+        it.relativeDir.toLowerCase().includes(q) ||
+        (it.probe?.videoCodec && it.probe.videoCodec.toLowerCase().includes(q)),
+    );
+  }, [queue.items, searchQuery]);
+
+  // Keep scrollTop within bounds when items shrink or row height changes
+  useEffect(() => {
+    const el = scrollerRef.current;
+    if (!el) return;
+    const maxScroll = Math.max(0, filteredItems.length * rowHeight - el.clientHeight);
+    if (el.scrollTop > maxScroll) {
+      el.scrollTop = maxScroll;
+      setScrollTop(maxScroll);
+    }
+  }, [filteredItems.length, rowHeight]);
+
+  const alreadyAv1QueuedCount = useMemo(() => {
+    let n = 0;
+    for (const it of queue.items) {
+      if (it.status !== 'queued' || !it.probe) continue;
+      if (it.probe.videoCodec?.toLowerCase() === 'av1' && (it.probe.encodedBySquash || it.probe.bitrateKbps <= 1150)) {
+        n += 1;
+      }
+    }
+    return n;
+  }, [queue.items]);
+
   if (queue.totalCount === 0) return null;
 
   const hasFinished = queue.doneCount + queue.skippedCount + queue.errorCount > 0;
+  const currentSortMeta = SORT_OPTIONS.find((s) => s.id === queue.sortMode) ?? SORT_OPTIONS[0];
+  const isCustomSort = queue.sortMode !== 'default';
+
+  const totalListHeight = filteredItems.length * rowHeight;
+  const startIndex = Math.max(0, Math.floor(scrollTop / rowHeight) - OVERSCAN);
+  const endIndex = Math.min(
+    filteredItems.length,
+    Math.ceil((scrollTop + viewportHeight) / rowHeight) + OVERSCAN,
+  );
+  const visibleItems = filteredItems.slice(startIndex, endIndex);
+
+  const handleSelectSort = (mode: QueueSortMode) => {
+    const meta = SORT_OPTIONS.find((s) => s.id === mode);
+    onSort(mode);
+    sortPop.close();
+    if (scrollerRef.current) {
+      scrollerRef.current.scrollTop = 0;
+      setScrollTop(0);
+    }
+    if (meta) {
+      setStatusAnnouncement(`Sorted queue by ${meta.label}, ${queue.totalCount} items`);
+    }
+  };
 
   return (
     <section className="queue-panel" aria-label="Video queue">
+      <p role="status" className="visually-hidden">
+        {statusAnnouncement}
+      </p>
+
       <div className="queue-head">
         <div className="queue-head-left">
-          <span className="queue-title">Queue ({queue.totalCount})</span>
+          <span className="queue-title">
+            Queue ({searchQuery.trim() ? `${filteredItems.length} / ` : ''}
+            {queue.totalCount.toLocaleString()})
+          </span>
           <span className="badge">{formatBytes(queue.totalInputBytes)}</span>
+          {queue.probingRemaining > 0 && (
+            <span className="badge cyan" title="Inspecting video metadata in background">
+              <span className="dot live" />
+              <span>Scanning {queue.probingRemaining.toLocaleString()} left</span>
+            </span>
+          )}
           {queue.doneCount > 0 && (
             <span className="badge green">
               {queue.doneCount} done
@@ -73,9 +482,149 @@ export function QueueList({
         </div>
 
         <div className="queue-head-actions">
+          {searchOpen ? (
+            <div className="q-search-box">
+              <Search size={11} className="q-search-ico" />
+              <input
+                ref={searchInputRef}
+                className="q-search-input"
+                value={searchQuery}
+                placeholder="Filter name, folder, codec…"
+                onChange={(e) => setSearchQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape') {
+                    setSearchQuery('');
+                    setSearchOpen(false);
+                  }
+                }}
+              />
+              <button
+                type="button"
+                className="q-search-clear"
+                onClick={() => {
+                  setSearchQuery('');
+                  setSearchOpen(false);
+                }}
+                aria-label="Close filter"
+              >
+                <X size={11} />
+              </button>
+            </div>
+          ) : (
+            queue.totalCount >= 8 && (
+              <button
+                type="button"
+                className="btn btn-xs btn-ghost"
+                onClick={() => {
+                  setSearchOpen(true);
+                  window.setTimeout(() => searchInputRef.current?.focus(), 20);
+                }}
+                title="Filter queue items by name, folder, or codec"
+                aria-label="Filter queue"
+              >
+                <Search size={12} />
+              </button>
+            )
+          )}
+
+          {/* Sort dropdown */}
+          <div className="popover-wrap">
+            <button
+              ref={sortPop.triggerRef}
+              id={sortPop.triggerId}
+              type="button"
+              popoverTarget={sortPop.popoverId}
+              className={`btn btn-xs ${isCustomSort ? 'btn-accent-soft' : 'btn-ghost'} ${sortPop.open ? 'open' : ''}`}
+              style={sortPop.triggerStyle}
+              aria-expanded={sortPop.open}
+              aria-controls={sortPop.popoverId}
+              title={`Queue priority order: ${currentSortMeta.label} (resets to Default on next app launch)`}
+            >
+              <ArrowUpDown size={11} />
+              <span>{isCustomSort ? currentSortMeta.shortLabel : 'Sort'}</span>
+            </button>
+
+            <div
+              ref={sortPop.popoverRef}
+              id={sortPop.popoverId}
+              popover="auto"
+              className={`pop-panel sort-pop ${sortPop.alignClass}`}
+              style={sortPop.popoverStyle}
+              aria-labelledby={sortPop.triggerId}
+            >
+              <div className="pop-section-row">
+                <span className="pop-section-label" style={{ padding: 0 }}>
+                  Queue Order
+                </span>
+                <span className="pop-session-note">Session only</span>
+              </div>
+
+              <div className="pop-list">
+                {SORT_OPTIONS.filter((s) => s.group === 'default').map((s) => (
+                  <button
+                    key={s.id}
+                    type="button"
+                    className={`pop-item ${queue.sortMode === s.id ? 'selected' : ''}`}
+                    onClick={() => handleSelectSort(s.id)}
+                  >
+                    <span className="pop-check" aria-hidden="true">
+                      {queue.sortMode === s.id && <Check size={13} color="#34d399" />}
+                    </span>
+                    <span className="pop-item-body">
+                      <span className="pop-item-title">{s.label}</span>
+                      <span className="pop-item-sub">{s.desc}</span>
+                    </span>
+                  </button>
+                ))}
+              </div>
+
+              <hr className="pop-sep" aria-hidden="true" />
+              <div className="pop-section-label">
+                <Sparkles size={10} style={{ display: 'inline', marginRight: 5, verticalAlign: -1 }} />
+                Smart Compression Priority
+              </div>
+              <div className="pop-list">
+                {SORT_OPTIONS.filter((s) => s.group === 'smart').map((s) => (
+                  <button
+                    key={s.id}
+                    type="button"
+                    className={`pop-item ${queue.sortMode === s.id ? 'selected' : ''}`}
+                    onClick={() => handleSelectSort(s.id)}
+                  >
+                    <span className="pop-check" aria-hidden="true">
+                      {queue.sortMode === s.id && <Check size={13} color="#34d399" />}
+                    </span>
+                    <span className="pop-item-body">
+                      <span className="pop-item-title">{s.label}</span>
+                      <span className="pop-item-sub">{s.desc}</span>
+                    </span>
+                  </button>
+                ))}
+              </div>
+
+              <hr className="pop-sep" aria-hidden="true" />
+              <div className="pop-section-label">Attributes</div>
+              <div className="pop-list">
+                {SORT_OPTIONS.filter((s) => s.group === 'attribute').map((s) => (
+                  <button
+                    key={s.id}
+                    type="button"
+                    className={`pop-item compact ${queue.sortMode === s.id ? 'selected' : ''}`}
+                    onClick={() => handleSelectSort(s.id)}
+                  >
+                    <span className="pop-check" aria-hidden="true">
+                      {queue.sortMode === s.id && <Check size={13} color="#34d399" />}
+                    </span>
+                    <span className="pop-item-title">{s.label}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+
           {queue.running && (
             <button type="button" className="btn btn-xs btn-ghost" onClick={onAddFiles}>
-              + Add Videos
+              + Add
             </button>
           )}
           {hasFinished && (
@@ -88,116 +637,162 @@ export function QueueList({
               Clear All
             </button>
           )}
+
+          {/* 3-dot List View Customization menu */}
+          <div className="popover-wrap">
+            <button
+              ref={viewPop.triggerRef}
+              id={viewPop.triggerId}
+              type="button"
+              popoverTarget={viewPop.popoverId}
+              className={`btn btn-xs btn-ghost q-more-btn ${viewPop.open ? 'open' : ''}`}
+              style={viewPop.triggerStyle}
+              aria-expanded={viewPop.open}
+              aria-controls={viewPop.popoverId}
+              title="Customize list appearance & queue tools"
+              aria-label="List view options"
+            >
+              <MoreVertical size={13} />
+            </button>
+
+            <div
+              ref={viewPop.popoverRef}
+              id={viewPop.popoverId}
+              popover="auto"
+              className={`pop-panel view-pop ${viewPop.alignClass}`}
+              style={viewPop.popoverStyle}
+              aria-labelledby={viewPop.triggerId}
+            >
+              <div className="pop-section-label">Row Height</div>
+              <div className="density-seg" role="group" aria-label="Row height">
+                {(
+                  [
+                    ['compact', 'Compact'],
+                    ['normal', 'Normal'],
+                    ['tall', 'Tall'],
+                    ['xl', 'XL'],
+                  ] as const
+                ).map(([val, label]) => (
+                  <button
+                    key={val}
+                    type="button"
+                    className={`density-btn ${listView.density === val ? 'active' : ''}`}
+                    aria-pressed={listView.density === val}
+                    onClick={() => onChangeListView({ density: val })}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+
+              <hr className="pop-sep" aria-hidden="true" />
+              <div className="pop-section-label">Display</div>
+              <div className="pop-list">
+                <button
+                  type="button"
+                  className="pop-toggle-item"
+                  aria-pressed={listView.showThumbnails}
+                  onClick={() => onChangeListView({ showThumbnails: !listView.showThumbnails })}
+                >
+                  <span>Show Thumbnails</span>
+                  <span className={`mini-switch ${listView.showThumbnails ? 'on' : ''}`} aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  className="pop-toggle-item"
+                  aria-pressed={listView.showFolderPath}
+                  onClick={() => onChangeListView({ showFolderPath: !listView.showFolderPath })}
+                >
+                  <span>Show Folder Path</span>
+                  <span className={`mini-switch ${listView.showFolderPath ? 'on' : ''}`} aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  className="pop-toggle-item"
+                  aria-pressed={listView.showEfficiency}
+                  onClick={() => onChangeListView({ showEfficiency: !listView.showEfficiency })}
+                >
+                  <span>Bitrate &amp; Est. Savings</span>
+                  <span className={`mini-switch ${listView.showEfficiency ? 'on' : ''}`} aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  className="pop-toggle-item"
+                  aria-pressed={listView.showActiveThumb}
+                  onClick={() => onChangeListView({ showActiveThumb: !listView.showActiveThumb })}
+                >
+                  <span>Active Worker Preview</span>
+                  <span className={`mini-switch ${listView.showActiveThumb ? 'on' : ''}`} aria-hidden="true" />
+                </button>
+              </div>
+
+              <hr className="pop-sep" aria-hidden="true" />
+              <div className="pop-section-label">Queue Utilities</div>
+              <div className="pop-list">
+                <button
+                  type="button"
+                  className="pop-item compact"
+                  disabled={alreadyAv1QueuedCount === 0}
+                  onClick={() => {
+                    onRemoveAlreadyAv1();
+                    viewPop.close();
+                  }}
+                >
+                  <span className="pop-check" aria-hidden="true">
+                    <SkipForward size={12} />
+                  </span>
+                  <span className="pop-item-title">
+                    Remove Already-AV1 ({alreadyAv1QueuedCount})
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  className="pop-item compact"
+                  onClick={() => {
+                    onClearThumbCache();
+                    viewPop.close();
+                  }}
+                >
+                  <span className="pop-check" aria-hidden="true">
+                    <Trash2 size={12} />
+                  </span>
+                  <span className="pop-item-title">Clear Thumbnail Cache</span>
+                </button>
+              </div>
+            </div>
+          </div>
         </div>
       </div>
 
-      <div className="queue-list scroller">
-        {queue.items.map((item) => {
-          const isActive =
-            item.status === 'encoding' ||
-            item.status === 'probing' ||
-            item.status === 'verifying';
-
-          const specParts: string[] = [];
-          if (item.probe?.videoCodec) specParts.push(item.probe.videoCodec.toUpperCase());
-          if (item.probe?.height) specParts.push(`${item.probe.height}p`);
-          if (item.probe?.fps) specParts.push(`${Math.round(item.probe.fps)}fps`);
-          if (item.probe?.durationSec) specParts.push(formatDuration(item.probe.durationSec));
-          if (item.status !== 'done') specParts.push(formatBytes(item.inputSizeBytes));
-
-          const subText = item.error
-            ? item.error
-            : item.note
-              ? item.note
-              : specParts.join(' · ') || item.inputPath;
-          const subClass = item.error ? 'q-sub err' : item.note ? 'q-sub warn' : 'q-sub';
-
-          return (
-            <div key={item.id} className={`q-row ${isActive ? 'active' : ''}`}>
-              <div className="q-left">
-                <StatusGlyph status={item.status} />
-                <div className="q-info">
-                  <span className="q-name" title={item.inputPath}>
-                    {item.fileName}
-                  </span>
-                  <span className={subClass} title={subText}>
-                    {subText}
-                  </span>
-                </div>
-              </div>
-
-              <div className="q-right">
-                {item.status === 'done' && item.outputSizeBytes != null && (
-                  <>
-                    <span className="q-sizes">
-                      {formatBytes(item.inputSizeBytes)} → {formatBytes(item.outputSizeBytes)}
-                    </span>
-                    {item.savedPct != null && item.savedPct > 0 && (
-                      <span className="badge green">−{item.savedPct.toFixed(1)}%</span>
-                    )}
-                    {item.originalDeleted && (
-                      <span
-                        className="badge"
-                        title="Original verified and safely removed"
-                      >
-                        <Trash2 size={10} />
-                      </span>
-                    )}
-                    {item.outputPath && (
-                      <button
-                        type="button"
-                        className="btn btn-xs btn-ghost"
-                        onClick={() => onReveal(item.outputPath!)}
-                        title="Show compressed file in Explorer"
-                        aria-label="Show in Explorer"
-                      >
-                        <FolderOpen size={13} />
-                      </button>
-                    )}
-                  </>
-                )}
-
-                {isActive && (
-                  <span className="badge cyan">
-                    {item.status === 'verifying'
-                      ? 'Verifying'
-                      : item.status === 'probing'
-                        ? 'Probing'
-                        : 'Encoding'}
-                  </span>
-                )}
-
-                {(item.status === 'error' || item.status === 'skipped' || item.status === 'cancelled') && (
-                  <button
-                    type="button"
-                    className="btn btn-xs"
-                    onClick={() => onRequeue(item.id)}
-                    title={
-                      item.status === 'skipped'
-                        ? 'Force compress this file anyway'
-                        : 'Retry this video'
-                    }
-                  >
-                    <RotateCcw size={11} />
-                    <span>{item.status === 'skipped' ? 'Force' : 'Retry'}</span>
-                  </button>
-                )}
-
-                {!isActive && (
-                  <button
-                    type="button"
-                    className="btn btn-xs btn-ghost"
-                    onClick={() => onRemove(item.id)}
-                    title="Remove from queue"
-                    aria-label="Remove item"
-                  >
-                    <X size={13} />
-                  </button>
-                )}
-              </div>
+      <div
+        ref={scrollerRef}
+        className="queue-list scroller"
+        onScroll={handleScroll}
+      >
+        {filteredItems.length === 0 ? (
+          <div className="q-empty-filter">
+            No queue items match &ldquo;{searchQuery}&rdquo;
+          </div>
+        ) : (
+          <div style={{ height: totalListHeight, position: 'relative', flexShrink: 0 }}>
+            <div style={{ transform: `translateY(${startIndex * rowHeight}px)` }}>
+              {visibleItems.map((item) => (
+                <QueueRow
+                  key={item.id}
+                  item={item}
+                  config={config}
+                  sortMode={queue.sortMode}
+                  listView={listView}
+                  thumbEpoch={thumbEpoch}
+                  rowHeight={rowHeight}
+                  onRemove={onRemove}
+                  onRequeue={onRequeue}
+                  onReveal={onReveal}
+                />
+              ))}
             </div>
-          );
-        })}
+          </div>
+        )}
       </div>
     </section>
   );

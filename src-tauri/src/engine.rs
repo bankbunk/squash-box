@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -8,18 +9,23 @@ use tauri::window::{ProgressBarState, ProgressBarStatus};
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::{Mutex, Notify};
+use tokio::task::JoinSet;
 use uuid::Uuid;
 use walkdir::WalkDir;
 
+use crate::fast_probe::{
+    file_mtime_ms, sort_items_by_mode, try_fast_probe_mp4, ProbeCache,
+};
 use crate::ffmpeg::{
     build_ffmpeg_args, compute_svt_lp, describe_source, describe_target, probe_media,
-    resolve_container, should_skip_already_av1, verify_encoded_file,
+    probe_media_quick, resolve_container, should_skip_already_av1, verify_encoded_file,
 };
 use crate::models::{
     is_video_extension, ActiveWorkerState, AfterFinishAction, AppSettings, DeleteMode, ItemStatus,
-    QueueItem, QueueSnapshot, SystemProfile,
+    MediaProbe, QueueItem, QueueSnapshot, QueueSortMode, SystemProfile, WorkerProgressEvent,
 };
 use crate::paths::{resolve_output_paths, AppPaths};
+use crate::thumbs::ThumbManager;
 use crate::win_native::{
     configure_tokio_hidden_command, execute_after_finish, free_disk_bytes, resume_process,
     set_sleep_prevention, suspend_process, JobGuard,
@@ -41,6 +47,10 @@ struct EngineInner {
     stopping: bool,
     active_worker_tasks: usize,
     items: Vec<QueueItem>,
+    next_seq: u64,
+    sort_mode: QueueSortMode,
+    probing_remaining: usize,
+    probe_generation: u64,
     workers: HashMap<usize, ActiveWorkerState>,
     controls: HashMap<usize, WorkerControl>,
     settings: AppSettings,
@@ -52,6 +62,8 @@ struct EngineInner {
 pub struct EngineHandle {
     inner: Arc<Mutex<EngineInner>>,
     paths: AppPaths,
+    probe_cache: Arc<Mutex<ProbeCache>>,
+    thumbs: Arc<ThumbManager>,
     job_guard: Arc<JobGuard>,
     wake_workers: Arc<Notify>,
 }
@@ -68,7 +80,20 @@ impl EngineHandle {
                 it.status = ItemStatus::Queued;
             }
         }
-        items.retain(|it| Path::new(&it.input_path).exists() || it.status == ItemStatus::Done);
+        // Only perform eager disk existence checks for modest queues so startup stays instant on large libraries
+        if items.len() <= 200 {
+            items.retain(|it| Path::new(&it.input_path).exists() || it.status == ItemStatus::Done);
+        }
+        let mut next_seq = items.iter().map(|i| i.added_seq).max().unwrap_or(0) + 1;
+        for it in &mut items {
+            if it.added_seq == 0 {
+                it.added_seq = next_seq;
+                next_seq += 1;
+            }
+        }
+
+        let probe_cache = ProbeCache::load(&paths.probe_cache_file());
+        let thumbs = Arc::new(ThumbManager::new(paths.thumbs_dir()));
 
         Self {
             inner: Arc::new(Mutex::new(EngineInner {
@@ -77,6 +102,10 @@ impl EngineHandle {
                 stopping: false,
                 active_worker_tasks: 0,
                 items,
+                next_seq,
+                sort_mode: QueueSortMode::Default,
+                probing_remaining: 0,
+                probe_generation: 0,
                 workers: HashMap::new(),
                 controls: HashMap::new(),
                 settings,
@@ -85,6 +114,8 @@ impl EngineHandle {
                 session_completed_ok: 0,
             })),
             paths,
+            probe_cache: Arc::new(Mutex::new(probe_cache)),
+            thumbs,
             job_guard: Arc::new(JobGuard::new()),
             wake_workers: Arc::new(Notify::new()),
         }
@@ -136,34 +167,53 @@ impl EngineHandle {
             .await
             .map_err(|e| format!("Scan task failed: {e}"))?;
 
-        let mut added_ids = Vec::new();
-        {
+        // Tier 0: look up instant cache hits before locking EngineInner (never nest locks!)
+        let cached_lookup: Vec<(PathBuf, String, u64, u64, Option<MediaProbe>)> = {
+            let cache = self.probe_cache.lock().await;
+            collected
+                .into_iter()
+                .map(|(path, rel_dir, size, mtime)| {
+                    let path_str = path.to_string_lossy();
+                    let hit = cache.get(&path_str, size, mtime);
+                    (path, rel_dir, size, mtime, hit)
+                })
+                .collect()
+        };
+
+        let mut to_probe: Vec<(String, PathBuf, u64, u64)> = Vec::new();
+        let (probe_gen, total_len) = {
             let mut guard = self.inner.lock().await;
-            let existing: std::collections::HashSet<String> = guard
+            let mut existing: std::collections::HashSet<String> = guard
                 .items
                 .iter()
                 .map(|i| i.input_path.to_ascii_lowercase())
                 .collect();
 
-            for (path, rel_dir) in collected {
+            for (path, rel_dir, meta_len, mtime_ms, cached_probe) in cached_lookup {
                 let path_str = path.to_string_lossy().to_string();
-                if existing.contains(&path_str.to_ascii_lowercase()) {
+                let key_low = path_str.to_ascii_lowercase();
+                if existing.contains(&key_low) {
                     continue;
                 }
-                let meta_len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                existing.insert(key_low);
+
                 let file_name = path
                     .file_name()
                     .and_then(|n| n.to_str())
                     .unwrap_or("video")
                     .to_string();
                 let id = format!("q_{}", &Uuid::new_v4().simple().to_string()[..10]);
+                let seq = guard.next_seq;
+                guard.next_seq += 1;
+
+                let needs_probe = cached_probe.is_none();
                 guard.items.push(QueueItem {
                     id: id.clone(),
                     input_path: path_str,
                     file_name,
                     relative_dir: rel_dir,
                     input_size_bytes: meta_len,
-                    probe: None,
+                    probe: cached_probe,
                     status: ItemStatus::Queued,
                     output_path: None,
                     output_size_bytes: None,
@@ -173,60 +223,105 @@ impl EngineHandle {
                     verified: false,
                     original_deleted: false,
                     force_encode: false,
+                    added_seq: seq,
+                    mtime_ms,
                     note: None,
                     error: None,
                 });
-                added_ids.push(id);
+                if needs_probe {
+                    to_probe.push((id, path, meta_len, mtime_ms));
+                }
             }
+
+            if guard.sort_mode != QueueSortMode::Default {
+                let mode = guard.sort_mode;
+                let cfg = guard.settings.config.clone();
+                sort_items_by_mode(&mut guard.items, mode, &cfg);
+            }
+            guard.probing_remaining = guard.probing_remaining.saturating_add(to_probe.len());
             let _ = self.paths.save_queue(&guard.items);
-        }
+            (guard.probe_generation, guard.items.len())
+        };
 
         self.emit_snapshot(app).await;
         self.wake_workers.notify_waiters();
 
-        // Background lightweight ffprobe for newly added files so codec/resolution appears right away
-        if !added_ids.is_empty() {
+        // Tier 1 (in-process read-only MP4 header parser) + Tier 2 (parallel tuned ffprobe)
+        if !to_probe.is_empty() {
             let inner = self.inner.clone();
             let paths = self.paths.clone();
+            let probe_cache = self.probe_cache.clone();
             let app_clone = app.clone();
             tokio::spawn(async move {
-                let Some(ffprobe_bin) = paths.find_binary("ffprobe") else {
-                    return;
-                };
-                for id in added_ids {
-                    let input_opt = {
-                        let g = inner.lock().await;
-                        g.items
-                            .iter()
-                            .find(|i| i.id == id && i.probe.is_none())
-                            .map(|i| PathBuf::from(&i.input_path))
-                    };
-                    let Some(input_path) = input_opt else {
-                        continue;
-                    };
-                    let ffprobe_clone = ffprobe_bin.clone();
-                    let probed = tokio::task::spawn_blocking(move || {
-                        probe_media(&ffprobe_clone, &input_path).ok()
-                    })
-                    .await
-                    .ok()
-                    .flatten();
-
-                    if let Some(p) = probed {
-                        let snap = {
-                            let mut g = inner.lock().await;
-                            if let Some(it) = g.items.iter_mut().find(|i| i.id == id) {
-                                it.probe = Some(p);
-                            }
-                            build_snapshot(&g)
-                        };
-                        let _ = app_clone.emit("queue-state", &snap);
-                    }
-                }
+                run_background_probe(to_probe, probe_gen, inner, paths, probe_cache, app_clone).await;
             });
         }
 
-        Ok(self.inner.lock().await.items.len())
+        Ok(total_len)
+    }
+
+    pub async fn sort_queue(&self, app: &AppHandle, mode: QueueSortMode) {
+        {
+            let mut guard = self.inner.lock().await;
+            guard.sort_mode = mode;
+            let cfg = guard.settings.config.clone();
+            sort_items_by_mode(&mut guard.items, mode, &cfg);
+            let _ = self.paths.save_queue(&guard.items);
+        }
+        self.emit_snapshot(app).await;
+    }
+
+    pub async fn remove_already_av1(&self, app: &AppHandle) -> usize {
+        let removed = {
+            let mut guard = self.inner.lock().await;
+            let cfg = guard.settings.config.clone();
+            let before = guard.items.len();
+            guard.items.retain(|it| {
+                if it.status != ItemStatus::Queued {
+                    return true;
+                }
+                match &it.probe {
+                    Some(p) => should_skip_already_av1(p, &cfg).is_none(),
+                    None => true,
+                }
+            });
+            let diff = before.saturating_sub(guard.items.len());
+            if diff > 0 {
+                let _ = self.paths.save_queue(&guard.items);
+            }
+            diff
+        };
+        if removed > 0 {
+            self.emit_snapshot(app).await;
+        }
+        removed
+    }
+
+    pub async fn get_thumbnail(&self, item_id: &str) -> Result<Option<String>, String> {
+        let Some(ffmpeg_bin) = self.paths.find_binary("ffmpeg") else {
+            return Ok(None);
+        };
+        let (target_path, duration_sec, is_encoding) = {
+            let guard = self.inner.lock().await;
+            let Some(it) = guard.items.iter().find(|i| i.id == item_id) else {
+                return Ok(None);
+            };
+            let best_path = it
+                .output_path
+                .as_ref()
+                .filter(|op| it.status == ItemStatus::Done && Path::new(op).is_file())
+                .cloned()
+                .unwrap_or_else(|| it.input_path.clone());
+            let dur = it.probe.as_ref().map(|p| p.duration_sec).unwrap_or(0.0);
+            (PathBuf::from(best_path), dur, guard.running)
+        };
+        self.thumbs
+            .get_thumbnail_data_url(&ffmpeg_bin, &target_path, duration_sec, is_encoding)
+            .await
+    }
+
+    pub fn clear_thumbnail_cache(&self) -> Result<usize, String> {
+        self.thumbs.clear_cache()
     }
 
     pub async fn remove_item(&self, app: &AppHandle, id: &str) -> Result<(), String> {
@@ -299,6 +394,9 @@ impl EngineHandle {
                 return Err("Stop active encoding before clearing the full queue.".into());
             }
             guard.items.clear();
+            guard.probe_generation = guard.probe_generation.wrapping_add(1);
+            guard.probing_remaining = 0;
+            guard.sort_mode = QueueSortMode::Default;
             let _ = self.paths.save_queue(&guard.items);
         }
         self.emit_snapshot(app).await;
@@ -346,6 +444,7 @@ impl EngineHandle {
         for worker_id in 0..worker_count {
             let inner = self.inner.clone();
             let paths = self.paths.clone();
+            let probe_cache = self.probe_cache.clone();
             let job_guard = self.job_guard.clone();
             let wake = self.wake_workers.clone();
             let app_clone = app.clone();
@@ -353,7 +452,18 @@ impl EngineHandle {
             let fp = ffprobe_bin.clone();
 
             tokio::spawn(async move {
-                worker_loop(worker_id, inner, paths, job_guard, wake, app_clone, ff, fp).await;
+                worker_loop(
+                    worker_id,
+                    inner,
+                    paths,
+                    probe_cache,
+                    job_guard,
+                    wake,
+                    app_clone,
+                    ff,
+                    fp,
+                )
+                .await;
             });
         }
 
@@ -543,20 +653,13 @@ fn effective_concurrency(settings: &AppSettings, system: &SystemProfile) -> usiz
     }
 }
 
-fn build_snapshot(guard: &EngineInner) -> QueueSnapshot {
-    let mut workers: Vec<ActiveWorkerState> = guard.workers.values().cloned().collect();
-    workers.sort_by_key(|w| w.worker_id);
-
-    let total_count = guard.items.len();
-    let mut queued_count = 0usize;
-    let mut done_count = 0usize;
-    let mut skipped_count = 0usize;
-    let mut error_count = 0usize;
-    let mut total_input_bytes = 0u64;
-    let mut total_saved_bytes = 0i64;
-
+fn compute_progress_metrics(
+    guard: &EngineInner,
+    workers: &[ActiveWorkerState],
+) -> (f64, Option<u64>) {
     let mut weighted_done = 0.0f64;
     let mut weighted_total = 0.0f64;
+    let mut queued_bytes = 0u64;
 
     let active_pct_map: HashMap<&str, f64> = workers
         .iter()
@@ -564,25 +667,13 @@ fn build_snapshot(guard: &EngineInner) -> QueueSnapshot {
         .collect();
 
     for it in &guard.items {
-        total_input_bytes = total_input_bytes.saturating_add(it.input_size_bytes);
         let w = (it.input_size_bytes.max(1_000_000)) as f64;
         weighted_total += w;
-
         match it.status {
-            ItemStatus::Queued => queued_count += 1,
-            ItemStatus::Done => {
-                done_count += 1;
-                weighted_done += w;
-                if let Some(sv) = it.saved_bytes {
-                    total_saved_bytes += sv;
-                }
+            ItemStatus::Queued => {
+                queued_bytes = queued_bytes.saturating_add(it.input_size_bytes);
             }
-            ItemStatus::Skipped => {
-                skipped_count += 1;
-                weighted_done += w;
-            }
-            ItemStatus::Error | ItemStatus::Cancelled => {
-                error_count += 1;
+            ItemStatus::Done | ItemStatus::Skipped | ItemStatus::Error | ItemStatus::Cancelled => {
                 weighted_done += w;
             }
             ItemStatus::Probing | ItemStatus::Encoding | ItemStatus::Verifying => {
@@ -598,22 +689,15 @@ fn build_snapshot(guard: &EngineInner) -> QueueSnapshot {
         0.0
     };
 
-    // Estimate remaining batch ETA from active workers + queued bytes ratio
     let batch_eta_sec = if guard.running && !workers.is_empty() {
         let active_max_eta = workers.iter().filter_map(|w| w.eta_sec).max().unwrap_or(0);
         let mut active_rate_bps = 0.0f64;
-        for w in &workers {
+        for w in workers {
             if w.progress_pct >= 1.5 && w.elapsed_sec > 0 {
                 let done_bytes = (w.input_size_bytes as f64) * (w.progress_pct / 100.0);
                 active_rate_bps += done_bytes / (w.elapsed_sec as f64);
             }
         }
-        let queued_bytes: u64 = guard
-            .items
-            .iter()
-            .filter(|i| i.status == ItemStatus::Queued)
-            .map(|i| i.input_size_bytes)
-            .sum();
         if queued_bytes == 0 {
             Some(active_max_eta)
         } else if active_rate_bps > 1000.0 {
@@ -626,6 +710,52 @@ fn build_snapshot(guard: &EngineInner) -> QueueSnapshot {
     } else {
         None
     };
+
+    (overall_pct, batch_eta_sec)
+}
+
+fn build_worker_progress(guard: &EngineInner) -> WorkerProgressEvent {
+    let mut workers: Vec<ActiveWorkerState> = guard.workers.values().cloned().collect();
+    workers.sort_by_key(|w| w.worker_id);
+    let (overall_pct, batch_eta_sec) = compute_progress_metrics(guard, &workers);
+    WorkerProgressEvent {
+        running: guard.running,
+        paused: guard.global_paused,
+        workers,
+        overall_pct,
+        batch_eta_sec,
+    }
+}
+
+fn build_snapshot(guard: &EngineInner) -> QueueSnapshot {
+    let mut workers: Vec<ActiveWorkerState> = guard.workers.values().cloned().collect();
+    workers.sort_by_key(|w| w.worker_id);
+
+    let total_count = guard.items.len();
+    let mut queued_count = 0usize;
+    let mut done_count = 0usize;
+    let mut skipped_count = 0usize;
+    let mut error_count = 0usize;
+    let mut total_input_bytes = 0u64;
+    let mut total_saved_bytes = 0i64;
+
+    for it in &guard.items {
+        total_input_bytes = total_input_bytes.saturating_add(it.input_size_bytes);
+        match it.status {
+            ItemStatus::Queued => queued_count += 1,
+            ItemStatus::Done => {
+                done_count += 1;
+                if let Some(sv) = it.saved_bytes {
+                    total_saved_bytes += sv;
+                }
+            }
+            ItemStatus::Skipped => skipped_count += 1,
+            ItemStatus::Error | ItemStatus::Cancelled => error_count += 1,
+            ItemStatus::Probing | ItemStatus::Encoding | ItemStatus::Verifying => {}
+        }
+    }
+
+    let (overall_pct, batch_eta_sec) = compute_progress_metrics(guard, &workers);
 
     QueueSnapshot {
         running: guard.running,
@@ -643,26 +773,39 @@ fn build_snapshot(guard: &EngineInner) -> QueueSnapshot {
         total_saved_bytes,
         batch_eta_sec,
         pending_power_action: guard.pending_power_action.clone(),
+        sort_mode: guard.sort_mode,
+        probing_remaining: guard.probing_remaining,
     }
 }
 
 fn update_taskbar_progress(app: &AppHandle, snap: &QueueSnapshot) {
+    let error_only = !snap.running && snap.error_count > 0 && snap.done_count == 0 && snap.queued_count == 0;
+    update_taskbar_progress_raw(app, snap.running, snap.paused, snap.overall_pct, error_only);
+}
+
+fn update_taskbar_progress_raw(
+    app: &AppHandle,
+    running: bool,
+    paused: bool,
+    overall_pct: f64,
+    error_only: bool,
+) {
     let Some(win) = app.get_webview_window("main") else {
         return;
     };
-    let state = if snap.running {
-        if snap.paused {
+    let state = if running {
+        if paused {
             ProgressBarState {
                 status: Some(ProgressBarStatus::Paused),
-                progress: Some(snap.overall_pct.round().clamp(0.0, 100.0) as u64),
+                progress: Some(overall_pct.round().clamp(0.0, 100.0) as u64),
             }
         } else {
             ProgressBarState {
                 status: Some(ProgressBarStatus::Normal),
-                progress: Some(snap.overall_pct.round().clamp(1.0, 100.0) as u64),
+                progress: Some(overall_pct.round().clamp(1.0, 100.0) as u64),
             }
         }
-    } else if snap.error_count > 0 && snap.done_count == 0 && snap.queued_count == 0 {
+    } else if error_only {
         ProgressBarState {
             status: Some(ProgressBarStatus::Error),
             progress: Some(100),
@@ -676,14 +819,17 @@ fn update_taskbar_progress(app: &AppHandle, snap: &QueueSnapshot) {
     let _ = win.set_progress_bar(state);
 }
 
-fn collect_video_files(raw_paths: Vec<String>) -> Vec<(PathBuf, String)> {
+fn collect_video_files(raw_paths: Vec<String>) -> Vec<(PathBuf, String, u64, u64)> {
     let mut out = Vec::new();
     for raw in raw_paths {
         let p = PathBuf::from(&raw);
         if p.is_file() {
             if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
                 if is_video_extension(ext) {
-                    out.push((p, String::new()));
+                    let (sz, mt) = std::fs::metadata(&p)
+                        .map(|m| (m.len(), file_mtime_ms(&m)))
+                        .unwrap_or((0, 0));
+                    out.push((p, String::new(), sz, mt));
                 }
             }
         } else if p.is_dir() {
@@ -720,7 +866,12 @@ fn collect_video_files(raw_paths: Vec<String>) -> Vec<(PathBuf, String)> {
                                     }
                                 })
                                 .unwrap_or_else(|| root_name.clone());
-                            out.push((ep.to_path_buf(), rel_parent));
+                            // Reuse WalkDir metadata (on Windows, FindNextFileW gives size + mtime for free!)
+                            let (sz, mt) = entry
+                                .metadata()
+                                .map(|m| (m.len(), file_mtime_ms(&m)))
+                                .unwrap_or((0, 0));
+                            out.push((ep.to_path_buf(), rel_parent, sz, mt));
                         }
                     }
                 }
@@ -730,14 +881,270 @@ fn collect_video_files(raw_paths: Vec<String>) -> Vec<(PathBuf, String)> {
     out
 }
 
+async fn flush_probe_batch(
+    updates: &mut Vec<(String, String, u64, u64, MediaProbe)>,
+    done_cnt: &mut usize,
+    probe_gen: u64,
+    inner: &Arc<Mutex<EngineInner>>,
+    probe_cache: &Arc<Mutex<ProbeCache>>,
+    app: &AppHandle,
+    final_flush: bool,
+) -> bool {
+    let batch = std::mem::take(updates);
+    let decremented = *done_cnt;
+    *done_cnt = 0;
+
+    if batch.is_empty() && decremented == 0 && !final_flush {
+        return true;
+    }
+    if !batch.is_empty() {
+        let mut cache = probe_cache.lock().await;
+        for (_, path_str, size, mtime, probe) in &batch {
+            cache.insert(path_str, *size, *mtime, probe.clone());
+        }
+    }
+    let snap_opt = {
+        let mut g = inner.lock().await;
+        if g.probe_generation != probe_gen {
+            return false;
+        }
+        if !batch.is_empty() {
+            let mut idx_map: HashMap<String, MediaProbe> = HashMap::with_capacity(batch.len());
+            for (id, _, _, _, probe) in batch {
+                idx_map.insert(id, probe);
+            }
+            for it in &mut g.items {
+                if it.probe.is_none() {
+                    if let Some(p) = idx_map.remove(&it.id) {
+                        it.probe = Some(p);
+                    }
+                }
+            }
+        }
+        g.probing_remaining = g.probing_remaining.saturating_sub(decremented);
+        if final_flush && g.sort_mode != QueueSortMode::Default {
+            let mode = g.sort_mode;
+            let cfg = g.settings.config.clone();
+            sort_items_by_mode(&mut g.items, mode, &cfg);
+        }
+        Some(build_snapshot(&g))
+    };
+    if let Some(snap) = snap_opt {
+        let _ = app.emit("queue-state", &snap);
+    }
+    true
+}
+
+async fn run_background_probe(
+    to_probe: Vec<(String, PathBuf, u64, u64)>,
+    probe_gen: u64,
+    inner: Arc<Mutex<EngineInner>>,
+    paths: AppPaths,
+    probe_cache: Arc<Mutex<ProbeCache>>,
+    app: AppHandle,
+) {
+    let ffprobe_bin = paths.find_binary("ffprobe");
+
+    // Split MP4/MOV (fast pure-Rust header scan) vs other formats (parallel tuned ffprobe)
+    let mut mp4_queue: Vec<(String, PathBuf, u64, u64)> = Vec::new();
+    let mut ffprobe_queue: Vec<(String, PathBuf, u64, u64)> = Vec::new();
+
+    for item in to_probe {
+        let is_mp4 = item
+            .1
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| matches!(e.to_ascii_lowercase().as_str(), "mp4" | "m4v" | "mov"))
+            .unwrap_or(false);
+        if is_mp4 {
+            mp4_queue.push(item);
+        } else {
+            ffprobe_queue.push(item);
+        }
+    }
+
+    let mut pending_updates: Vec<(String, String, u64, u64, MediaProbe)> = Vec::new();
+    let mut pending_done_count = 0usize;
+    let mut last_flush = Instant::now();
+
+    // Phase 1: Ultra-fast parallel pure-Rust MP4 header scan (6 concurrent blocking workers)
+    if !mp4_queue.is_empty() {
+        let mut iter = mp4_queue.into_iter();
+        let mut set: JoinSet<(String, PathBuf, u64, u64, Option<MediaProbe>)> = JoinSet::new();
+        let max_fast = 6usize;
+
+        while set.len() < max_fast {
+            if let Some((id, path, size, mtime)) = iter.next() {
+                set.spawn_blocking(move || {
+                    let res = try_fast_probe_mp4(&path, size);
+                    (id, path, size, mtime, res)
+                });
+            } else {
+                break;
+            }
+        }
+
+        let mut aborted = false;
+        while let Some(joined) = set.join_next().await {
+            if let Ok((id, path, size, mtime, res)) = joined {
+                if let Some(probe) = res {
+                    let path_str = path.to_string_lossy().to_string();
+                    pending_updates.push((id, path_str, size, mtime, probe));
+                    pending_done_count += 1;
+                } else {
+                    // Fallback to ffprobe for fragmented or unusual MP4s
+                    ffprobe_queue.push((id, path, size, mtime));
+                }
+            } else {
+                pending_done_count += 1;
+            }
+
+            if last_flush.elapsed() >= Duration::from_millis(250) || pending_done_count >= 180 {
+                last_flush = Instant::now();
+                let keep_going = flush_probe_batch(
+                    &mut pending_updates,
+                    &mut pending_done_count,
+                    probe_gen,
+                    &inner,
+                    &probe_cache,
+                    &app,
+                    false,
+                )
+                .await;
+                if !keep_going {
+                    aborted = true;
+                    break;
+                }
+            }
+
+            if !aborted {
+                if let Some((id, path, size, mtime)) = iter.next() {
+                    set.spawn_blocking(move || {
+                        let res = try_fast_probe_mp4(&path, size);
+                        (id, path, size, mtime, res)
+                    });
+                }
+            }
+        }
+        if aborted {
+            set.abort_all();
+            return;
+        }
+    }
+
+    // Phase 2: Parallel tuned ffprobe fallback for MKV/WebM/TS/AVI and exotic MP4s
+    if !ffprobe_queue.is_empty() {
+        if let Some(fp_bin) = ffprobe_bin {
+            let mut iter = ffprobe_queue.into_iter();
+            let mut set: JoinSet<(String, PathBuf, u64, u64, Option<MediaProbe>)> = JoinSet::new();
+
+            let mut aborted = false;
+            loop {
+                let target_conc = {
+                    let g = inner.lock().await;
+                    if g.probe_generation != probe_gen {
+                        aborted = true;
+                        0
+                    } else if g.running {
+                        1usize
+                    } else {
+                        (g.system.logical_cores / 2).clamp(2, 4)
+                    }
+                };
+                if aborted {
+                    set.abort_all();
+                    return;
+                }
+
+                while set.len() < target_conc {
+                    if let Some((id, path, size, mtime)) = iter.next() {
+                        let fp = fp_bin.clone();
+                        set.spawn_blocking(move || {
+                            let res = probe_media_quick(&fp, &path).ok();
+                            (id, path, size, mtime, res)
+                        });
+                    } else {
+                        break;
+                    }
+                }
+
+                let Some(joined) = set.join_next().await else {
+                    break;
+                };
+                pending_done_count += 1;
+                if let Ok((id, path, size, mtime, Some(probe))) = joined {
+                    let path_str = path.to_string_lossy().to_string();
+                    pending_updates.push((id, path_str, size, mtime, probe));
+                }
+
+                if last_flush.elapsed() >= Duration::from_millis(300) || pending_done_count >= 24 {
+                    last_flush = Instant::now();
+                    let keep_going = flush_probe_batch(
+                        &mut pending_updates,
+                        &mut pending_done_count,
+                        probe_gen,
+                        &inner,
+                        &probe_cache,
+                        &app,
+                        false,
+                    )
+                    .await;
+                    if !keep_going {
+                        set.abort_all();
+                        return;
+                    }
+                }
+            }
+        } else {
+            pending_done_count += ffprobe_queue.len();
+        }
+    }
+
+    // Final flush, auto-resort if session sort is active, and persist cache + queue once
+    let alive = flush_probe_batch(
+        &mut pending_updates,
+        &mut pending_done_count,
+        probe_gen,
+        &inner,
+        &probe_cache,
+        &app,
+        true,
+    )
+    .await;
+
+    if alive {
+        {
+            let mut cache = probe_cache.lock().await;
+            cache.save_if_dirty(&paths.probe_cache_file());
+        }
+        let items_to_save = {
+            let g = inner.lock().await;
+            if g.probe_generation == probe_gen {
+                Some(g.items.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(items) = items_to_save {
+            let paths_save = paths.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = paths_save.save_queue(&items);
+            })
+            .await;
+        }
+    }
+}
+
 fn kill_pid(pid: u32) {
     crate::win_native::terminate_process(pid);
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn worker_loop(
     worker_id: usize,
     inner: Arc<Mutex<EngineInner>>,
     paths: AppPaths,
+    probe_cache: Arc<Mutex<ProbeCache>>,
     job_guard: Arc<JobGuard>,
     _wake: Arc<Notify>,
     app: AppHandle,
@@ -843,6 +1250,7 @@ async fn worker_loop(
             eff_conc,
             &inner,
             &paths,
+            &probe_cache,
             &job_guard,
             &app,
             &ffmpeg_bin,
@@ -903,7 +1311,8 @@ async fn process_one_item(
     system: SystemProfile,
     eff_conc: usize,
     inner: &Arc<Mutex<EngineInner>>,
-    _paths: &AppPaths,
+    paths: &AppPaths,
+    probe_cache: &Arc<Mutex<ProbeCache>>,
     job_guard: &Arc<JobGuard>,
     app: &AppHandle,
     ffmpeg_bin: &Path,
@@ -915,21 +1324,22 @@ async fn process_one_item(
         return;
     }
 
-    // 1. Probe
-    let probe = if let Some(p) = item.probe.clone() {
-        p
-    } else {
-        let fp = ffprobe_bin.to_path_buf();
-        let ip = input_path.clone();
-        match tokio::task::spawn_blocking(move || probe_media(&fp, &ip)).await {
-            Ok(Ok(p)) => p,
-            Ok(Err(e)) => {
-                finish_item_error(inner, &item.id, &e).await;
-                return;
-            }
-            Err(e) => {
-                finish_item_error(inner, &item.id, &format!("Probe failed: {e}")).await;
-                return;
+    // 1. Authoritative full ffprobe before encoding (upgrades any fast header-only probe)
+    let probe = match item.probe.clone() {
+        Some(p) if !p.fast_probe => p,
+        _ => {
+            let fp = ffprobe_bin.to_path_buf();
+            let ip = input_path.clone();
+            match tokio::task::spawn_blocking(move || probe_media(&fp, &ip)).await {
+                Ok(Ok(p)) => p,
+                Ok(Err(e)) => {
+                    finish_item_error(inner, &item.id, &e).await;
+                    return;
+                }
+                Err(e) => {
+                    finish_item_error(inner, &item.id, &format!("Probe failed: {e}")).await;
+                    return;
+                }
             }
         }
     };
@@ -1166,7 +1576,7 @@ async fn process_one_item(
                                 ws.elapsed_sec = active_elapsed_sec as u64;
                             }
                         }
-                        emit_current(inner, app).await;
+                        emit_worker_progress(inner, app).await;
                     }
                 }
                 _ => {}
@@ -1271,6 +1681,7 @@ async fn process_one_item(
     }
 
     // 7. Safe Deletion / Atomic Move to Final Destination
+    let orig_mtime = std::fs::metadata(&input_path).and_then(|m| m.modified()).ok();
     let mut notes: Vec<String> = Vec::new();
     if let Some(n) = audio_note {
         notes.push(n);
@@ -1278,19 +1689,26 @@ async fn process_one_item(
 
     let mut original_deleted = false;
     let final_path = if settings.delete_original_after_verify {
-        let del_result = match settings.delete_mode {
-            DeleteMode::RecycleBin => trash::delete(&input_path).map_err(|e| e.to_string()),
-            DeleteMode::Permanent => std::fs::remove_file(&input_path).map_err(|e| e.to_string()),
-        };
+        let del_result = delete_file_with_retry(&input_path, &settings.delete_mode).await;
 
         match del_result {
             Ok(_) => {
                 original_deleted = true;
-                match move_file_safe(&resolved.temp_path, &resolved.replace_final_path) {
+                match move_file_safe_retry(&resolved.temp_path, &resolved.replace_final_path).await {
                     Ok(_) => resolved.replace_final_path.clone(),
                     Err(e) => {
                         notes.push(format!("Saved with alternate name ({e})"));
-                        let _ = move_file_safe(&resolved.temp_path, &resolved.keep_final_path);
+                        if let Err(mv_err) =
+                            move_file_safe_retry(&resolved.temp_path, &resolved.keep_final_path).await
+                        {
+                            finish_item_error(
+                                inner,
+                                &item.id,
+                                &format!("Original deleted but finalizing output failed: {mv_err}"),
+                            )
+                            .await;
+                            return;
+                        }
                         resolved.keep_final_path.clone()
                     }
                 }
@@ -1300,20 +1718,43 @@ async fn process_one_item(
                 notes.push(format!(
                     "Original kept (could not delete: {e}); saved separately"
                 ));
-                if let Err(mv_err) = move_file_safe(&resolved.temp_path, &resolved.keep_final_path) {
-                    finish_item_error(inner, &item.id, &format!("Failed finalizing output: {mv_err}")).await;
+                if let Err(mv_err) =
+                    move_file_safe_retry(&resolved.temp_path, &resolved.keep_final_path).await
+                {
+                    finish_item_error(inner, &item.id, &format!("Failed finalizing output: {mv_err}"))
+                        .await;
                     return;
                 }
                 resolved.keep_final_path.clone()
             }
         }
     } else {
-        if let Err(mv_err) = move_file_safe(&resolved.temp_path, &resolved.keep_final_path) {
-            finish_item_error(inner, &item.id, &format!("Failed finalizing output: {mv_err}")).await;
+        if let Err(mv_err) =
+            move_file_safe_retry(&resolved.temp_path, &resolved.keep_final_path).await
+        {
+            finish_item_error(inner, &item.id, &format!("Failed finalizing output: {mv_err}"))
+                .await;
             return;
         }
         resolved.keep_final_path.clone()
     };
+
+    // Optionally preserve original modified timestamp for library chronological order
+    if settings.preserve_timestamps {
+        if let Some(mt) = orig_mtime {
+            if let Ok(f) = OpenOptions::new().write(true).open(&final_path) {
+                let _ = f.set_modified(mt);
+            }
+        }
+    }
+
+    // Update probe cache with final compressed file metadata so re-drops instantly know it's AV1
+    if let Ok(meta) = std::fs::metadata(&final_path) {
+        let final_str = final_path.to_string_lossy().to_string();
+        let mut cache = probe_cache.lock().await;
+        cache.insert(&final_str, meta.len(), file_mtime_ms(&meta), out_probe.clone());
+        cache.save_if_dirty(&paths.probe_cache_file());
+    }
 
     let elapsed_sec = ((started.elapsed().as_millis().saturating_sub(paused_ms as u128)) as f64)
         / 1000.0;
@@ -1343,13 +1784,58 @@ async fn process_one_item(
     }
 }
 
-fn move_file_safe(from: &Path, to: &Path) -> Result<(), String> {
-    if std::fs::rename(from, to).is_ok() {
-        return Ok(());
+async fn delete_file_with_retry(path: &Path, mode: &DeleteMode) -> Result<(), String> {
+    let mut last_err = String::new();
+    for attempt in 0..4u32 {
+        let p = path.to_path_buf();
+        let m = mode.clone();
+        let res = tokio::task::spawn_blocking(move || match m {
+            DeleteMode::RecycleBin => trash::delete(&p).map_err(|e| e.to_string()),
+            DeleteMode::Permanent => std::fs::remove_file(&p).map_err(|e| e.to_string()),
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+
+        match res {
+            Ok(_) => return Ok(()),
+            Err(e) => {
+                last_err = e;
+                if attempt < 3 {
+                    tokio::time::sleep(Duration::from_millis(160 * (attempt as u64 + 1))).await;
+                }
+            }
+        }
     }
-    std::fs::copy(from, to).map_err(|e| format!("Copy failed: {e}"))?;
-    let _ = std::fs::remove_file(from);
-    Ok(())
+    Err(last_err)
+}
+
+async fn move_file_safe_retry(from: &Path, to: &Path) -> Result<(), String> {
+    let mut last_err = String::new();
+    // Retry rename first (handles brief Windows Defender / Explorer / Recycle Bin handle release)
+    for attempt in 0..8u32 {
+        match std::fs::rename(from, to) {
+            Ok(_) => return Ok(()),
+            Err(e) => {
+                last_err = e.to_string();
+                if attempt < 7 {
+                    tokio::time::sleep(Duration::from_millis(140 * (attempt as u64 + 1).min(4)))
+                        .await;
+                }
+            }
+        }
+    }
+    // Cross-volume or locked-rename fallback: copy + remove temp
+    let from_c = from.to_path_buf();
+    let to_c = to.to_path_buf();
+    let copy_res = tokio::task::spawn_blocking(move || {
+        std::fs::copy(&from_c, &to_c).map_err(|e| format!("Copy failed: {e}"))?;
+        let _ = std::fs::remove_file(&from_c);
+        Ok::<(), String>(())
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+
+    copy_res.map_err(|e| format!("{last_err}; {e}"))
 }
 
 async fn finish_item_error(inner: &Arc<Mutex<EngineInner>>, id: &str, msg: &str) {
@@ -1366,6 +1852,15 @@ async fn finish_item_skipped(inner: &Arc<Mutex<EngineInner>>, id: &str, reason: 
         it.status = ItemStatus::Skipped;
         it.note = Some(reason.to_string());
     }
+}
+
+async fn emit_worker_progress(inner: &Arc<Mutex<EngineInner>>, app: &AppHandle) {
+    let ev = {
+        let g = inner.lock().await;
+        build_worker_progress(&g)
+    };
+    update_taskbar_progress_raw(app, ev.running, ev.paused, ev.overall_pct, false);
+    let _ = app.emit("worker-progress", &ev);
 }
 
 async fn emit_current(inner: &Arc<Mutex<EngineInner>>, app: &AppHandle) {

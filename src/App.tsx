@@ -2,23 +2,31 @@ import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import {
   AlertTriangle,
   FolderOutput,
+  Replace,
   ShieldCheck,
   SlidersHorizontal,
   Upload,
 } from 'lucide-react';
 import { ActiveStage } from './components/ActiveStage';
 import { CustomizeDialog } from './components/CustomizeDialog';
+import { PresetDropdown } from './components/PresetDropdown';
 import { QueueList } from './components/QueueList';
 import { SettingsDialog, type SettingsTab } from './components/SettingsDialog';
 import { TitleBar } from './components/TitleBar';
 import { bridge } from './lib/bridge';
+import { configsEqual } from './lib/format';
+import { clearMemoryThumbCache, getThumbCacheEpoch } from './lib/thumbCache';
 import { useModalDialog } from './lib/useModalDialog';
 import {
+  DEFAULT_LIST_VIEW_PREFS,
   PRESETS,
   type AppSettings,
+  type CustomPreset,
   type FfmpegUpdateInfo,
+  type ListViewPrefs,
   type PresetId,
   type QueueSnapshot,
+  type QueueSortMode,
   type SystemProfile,
   type TaskProgressEvent,
   type UpdateInfo,
@@ -105,6 +113,7 @@ export function App() {
   const [queue, setQueue] = useState<QueueSnapshot | null>(null);
   const [dragging, setDragging] = useState(false);
   const [customizeOpen, setCustomizeOpen] = useState(false);
+  const [customizeStartSave, setCustomizeStartSave] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('output');
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
@@ -112,6 +121,7 @@ export function App() {
   const [ffmpegUpdateInfo, setFfmpegUpdateInfo] = useState<FfmpegUpdateInfo | null>(null);
   const [checkingFfmpeg, setCheckingFfmpeg] = useState(false);
   const [taskProgress, setTaskProgress] = useState<TaskProgressEvent | null>(null);
+  const [thumbEpoch, setThumbEpoch] = useState(() => getThumbCacheEpoch());
   const [toasts, setToasts] = useState<Toast[]>([]);
   const toastId = useRef(1);
 
@@ -130,7 +140,13 @@ export function App() {
     bridge.getBootstrap().then((data) => {
       if (!mounted) return;
       setSystem(data.system);
-      setSettings(data.settings);
+      setSettings({
+        ...data.settings,
+        customPresets: data.settings.customPresets ?? [],
+        activeCustomPresetId: data.settings.activeCustomPresetId ?? null,
+        preserveTimestamps: data.settings.preserveTimestamps ?? false,
+        listView: { ...DEFAULT_LIST_VIEW_PREFS, ...(data.settings.listView ?? {}) },
+      });
       setQueue(data.queue);
 
       // Optional demo auto-open for documentation screenshots
@@ -155,6 +171,24 @@ export function App() {
     bridge
       .onQueueState((snap) => {
         if (mounted) setQueue(snap);
+      })
+      .then((u) => unlisteners.push(u));
+
+    bridge
+      .onWorkerProgress((ev) => {
+        if (!mounted) return;
+        setQueue((prev) =>
+          prev
+            ? {
+                ...prev,
+                running: ev.running,
+                paused: ev.paused,
+                workers: ev.workers,
+                overallPct: ev.overallPct,
+                batchEtaSec: ev.batchEtaSec,
+              }
+            : prev,
+        );
       })
       .then((u) => unlisteners.push(u));
 
@@ -191,15 +225,86 @@ export function App() {
     [pushToast],
   );
 
-  const selectPreset = (id: Exclude<PresetId, 'custom'>) => {
+  const selectBuiltinPreset = (id: Exclude<PresetId, 'custom'>) => {
     if (!settings) return;
     const meta = PRESETS.find((p) => p.id === id);
     if (!meta) return;
     saveSettings({
       ...settings,
       presetId: id,
+      activeCustomPresetId: null,
       config: { ...meta.config },
     });
+  };
+
+  const selectCustomPreset = (preset: CustomPreset) => {
+    if (!settings) return;
+    saveSettings({
+      ...settings,
+      presetId: 'custom',
+      activeCustomPresetId: preset.id,
+      config: { ...preset.config },
+    });
+  };
+
+  const editCustomPreset = (preset: CustomPreset) => {
+    selectCustomPreset(preset);
+    setCustomizeStartSave(false);
+    setCustomizeOpen(true);
+  };
+
+  const deleteCustomPreset = (preset: CustomPreset) => {
+    if (!settings) return;
+    const nextList = settings.customPresets.filter((p) => p.id !== preset.id);
+    const wasActive = settings.activeCustomPresetId === preset.id;
+    saveSettings({
+      ...settings,
+      activeCustomPresetId: wasActive ? null : settings.activeCustomPresetId,
+      customPresets: nextList,
+    });
+    pushToast(`Deleted preset "${preset.name}"`);
+  };
+
+  const updateListView = useCallback(
+    (patch: Partial<ListViewPrefs>) => {
+      if (!settings) return;
+      saveSettings({
+        ...settings,
+        listView: { ...settings.listView, ...patch },
+      });
+    },
+    [settings, saveSettings],
+  );
+
+  const handleSortQueue = (mode: QueueSortMode) => {
+    bridge.sortQueue(mode).catch((e) => pushToast(String(e), 'err'));
+  };
+
+  const handleRemoveAlreadyAv1 = async () => {
+    try {
+      const removed = await bridge.removeAlreadyAv1();
+      pushToast(
+        removed > 0
+          ? `Removed ${removed.toLocaleString()} already-AV1 item${removed === 1 ? '' : 's'} from queue`
+          : 'No already-AV1 queued items found',
+      );
+    } catch (e) {
+      pushToast(String(e), 'err');
+    }
+  };
+
+  const handleClearThumbCache = async () => {
+    try {
+      const removed = await bridge.clearThumbnailCache();
+      setThumbEpoch(clearMemoryThumbCache());
+      pushToast(
+        removed > 0
+          ? `Cleared ${removed.toLocaleString()} cached thumbnail${removed === 1 ? '' : 's'}`
+          : 'Thumbnail cache is already empty',
+      );
+    } catch (e) {
+      pushToast(String(e), 'err');
+    }
   };
 
   const handleAddFiles = async () => {
@@ -290,14 +395,26 @@ export function App() {
     return <div className="app-frame" />;
   }
 
-  const outputLabel =
-    settings.outputMode === 'same_folder'
+  const isReplaceInPlace =
+    settings.outputMode === 'same_folder' && settings.deleteOriginalAfterVerify;
+
+  const outputLabel = isReplaceInPlace
+    ? 'Replace in place'
+    : settings.outputMode === 'same_folder'
       ? 'Same folder'
       : settings.outputMode === 'subfolder'
         ? `./${settings.subfolderName || 'Squashed'}`
         : settings.customOutputDir
           ? settings.customOutputDir.split(/[/\\]/).filter(Boolean).pop() || 'Custom'
           : 'Custom folder';
+
+  const activeSavedPreset =
+    settings.presetId === 'custom' && settings.activeCustomPresetId
+      ? settings.customPresets.find((p) => p.id === settings.activeCustomPresetId) ?? null
+      : null;
+  const hasUnsavedCustomEdits =
+    settings.presetId === 'custom' &&
+    (!activeSavedPreset || !configsEqual(settings.config, activeSavedPreset.config));
 
   const powerAction =
     queue.pendingPowerAction === 'sleep' || queue.pendingPowerAction === 'shutdown'
@@ -340,41 +457,47 @@ export function App() {
 
         <div className="control-bar">
           <div className="ctrl-group">
-            <div className="segmented" role="group" aria-label="Compression preset">
-              {PRESETS.map((p) => (
-                <button
-                  key={p.id}
-                  type="button"
-                  className={`seg-btn ${settings.presetId === p.id ? 'active' : ''}`}
-                  onClick={() => selectPreset(p.id)}
-                  title={p.shortDesc}
-                >
-                  {p.name}
-                </button>
-              ))}
-            </div>
+            <PresetDropdown
+              settings={settings}
+              onSelectBuiltin={selectBuiltinPreset}
+              onSelectCustom={selectCustomPreset}
+              onEditCustom={editCustomPreset}
+              onDeleteCustom={deleteCustomPreset}
+              onOpenCustomize={(startSave) => {
+                setCustomizeStartSave(Boolean(startSave));
+                setCustomizeOpen(true);
+              }}
+            />
 
             <button
               type="button"
-              className={`btn btn-sm ${settings.presetId === 'custom' ? 'btn-warn' : ''}`}
-              onClick={() => setCustomizeOpen(true)}
+              className={`btn btn-sm ${hasUnsavedCustomEdits ? 'btn-warn' : ''}`}
+              onClick={() => {
+                setCustomizeStartSave(false);
+                setCustomizeOpen(true);
+              }}
+              title="Customize codec, CRF, resolution, FPS, and manage saved presets"
             >
               <SlidersHorizontal size={12} />
-              <span>{settings.presetId === 'custom' ? 'Custom' : 'Customize'}</span>
+              <span>Customize</span>
             </button>
           </div>
 
           <div className="ctrl-group">
             <button
               type="button"
-              className="toggle-chip"
+              className={`toggle-chip ${isReplaceInPlace ? 'inplace' : ''}`}
               onClick={() => {
                 setSettingsTab('output');
                 setSettingsOpen(true);
               }}
-              title="Configure output folder and naming"
+              title={
+                isReplaceInPlace
+                  ? 'Replaces each verified video with the exact original filename in the exact original folder (no [AV1] suffix)'
+                  : 'Configure output folder and naming'
+              }
             >
-              <FolderOutput size={13} />
+              {isReplaceInPlace ? <Replace size={13} color="#34d399" /> : <FolderOutput size={13} />}
               <span>{outputLabel}</span>
             </button>
 
@@ -405,6 +528,7 @@ export function App() {
           queue={queue}
           settings={settings}
           ffmpegAvailable={system.ffmpegAvailable}
+          thumbEpoch={thumbEpoch}
           onAddFiles={handleAddFiles}
           onAddFolder={handleAddFolder}
           onStart={handleStart}
@@ -417,6 +541,13 @@ export function App() {
 
         <QueueList
           queue={queue}
+          config={settings.config}
+          listView={settings.listView}
+          thumbEpoch={thumbEpoch}
+          onChangeListView={updateListView}
+          onSort={handleSortQueue}
+          onRemoveAlreadyAv1={handleRemoveAlreadyAv1}
+          onClearThumbCache={handleClearThumbCache}
           onRemove={(id) => bridge.removeItem(id).catch((e) => pushToast(String(e), 'err'))}
           onRequeue={(id) => bridge.requeueItem(id).catch((e) => pushToast(String(e), 'err'))}
           onReveal={(path) => bridge.revealPath(path).catch((e) => pushToast(String(e), 'err'))}
@@ -438,9 +569,14 @@ export function App() {
 
       <CustomizeDialog
         open={customizeOpen}
+        startSaveMode={customizeStartSave}
         settings={settings}
         onChange={saveSettings}
-        onClose={() => setCustomizeOpen(false)}
+        onNotify={pushToast}
+        onClose={() => {
+          setCustomizeOpen(false);
+          setCustomizeStartSave(false);
+        }}
       />
 
       <SettingsDialog
@@ -461,6 +597,7 @@ export function App() {
         onInstallUpdate={handleInstallUpdate}
         onCheckFfmpeg={handleCheckFfmpeg}
         onUpdateFfmpeg={handleUpdateFfmpeg}
+        onClearThumbCache={handleClearThumbCache}
         onClose={() => setSettingsOpen(false)}
       />
 

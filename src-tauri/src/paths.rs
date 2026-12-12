@@ -1,9 +1,12 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::Serialize;
 
 use crate::models::{AppSettings, OutputMode, QueueItem};
+
+static TMP_WRITE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone)]
 pub struct AppPaths {
@@ -42,6 +45,14 @@ impl AppPaths {
 
     pub fn queue_file(&self) -> PathBuf {
         self.data_dir.join("queue.json")
+    }
+
+    pub fn probe_cache_file(&self) -> PathBuf {
+        self.data_dir.join("cache").join("probe-cache.json")
+    }
+
+    pub fn thumbs_dir(&self) -> PathBuf {
+        self.data_dir.join("cache").join("thumbs")
     }
 
     pub fn bin_dir(&self) -> PathBuf {
@@ -122,7 +133,11 @@ impl AppPaths {
     }
 
     pub fn save_queue(&self, items: &[QueueItem]) -> Result<(), String> {
-        atomic_write_json(&self.queue_file(), items)
+        if items.len() > 200 {
+            atomic_write_json_compact(&self.queue_file(), items)
+        } else {
+            atomic_write_json(&self.queue_file(), items)
+        }
     }
 }
 
@@ -152,7 +167,20 @@ fn atomic_write_json<T: Serialize + ?Sized>(path: &Path, val: &T) -> Result<(), 
         let _ = fs::create_dir_all(parent);
     }
     let json = serde_json::to_string_pretty(val).map_err(|e| e.to_string())?;
-    let tmp = path.with_extension("json.tmp");
+    write_json_str_atomic(path, &json)
+}
+
+fn atomic_write_json_compact<T: Serialize + ?Sized>(path: &Path, val: &T) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let json = serde_json::to_string(val).map_err(|e| e.to_string())?;
+    write_json_str_atomic(path, &json)
+}
+
+fn write_json_str_atomic(path: &Path, json: &str) -> Result<(), String> {
+    let seq = TMP_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("json.{}.{seq}.tmp", std::process::id()));
     fs::write(&tmp, json).map_err(|e| format!("Failed writing {}: {e}", tmp.display()))?;
     if fs::rename(&tmp, path).is_err() {
         fs::copy(&tmp, path).map_err(|e| format!("Failed saving {}: {e}", path.display()))?;
@@ -223,7 +251,11 @@ pub fn resolve_output_paths(
     let same_dir = same_directory(input_parent, &output_dir);
 
     let keep_base = if same_dir {
-        format!("{stem}{suffix}.{container}")
+        if !suffix.is_empty() && stem.to_ascii_lowercase().ends_with(&suffix.to_ascii_lowercase()) {
+            format!("{stem}.{container}")
+        } else {
+            format!("{stem}{suffix}.{container}")
+        }
     } else {
         format!("{stem}.{container}")
     };

@@ -5,16 +5,20 @@ import { getCurrentWindow } from '@tauri-apps/api/window';
 import { open as dialogOpen } from '@tauri-apps/plugin-dialog';
 
 import {
+  DEFAULT_LIST_VIEW_PREFS,
   PRESETS,
   type AppSettings,
   type BootstrapPayload,
   type FfmpegUpdateInfo,
   type FfmpegUpdateResult,
   type QueueSnapshot,
+  type QueueSortMode,
   type SystemProfile,
   type TaskProgressEvent,
   type UpdateInfo,
+  type WorkerProgressEvent,
 } from '../types';
+import { computeEfficiencyJs } from './format';
 
 export function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
@@ -22,6 +26,30 @@ export function isTauriRuntime(): boolean {
 
 const DEFAULT_DEMO_SETTINGS: AppSettings = {
   presetId: 'av1-essential',
+  activeCustomPresetId: null,
+  customPresets: [
+    {
+      id: 'cp_asmr_compact',
+      name: 'ASMR 720p Compact',
+      config: {
+        ...PRESETS[0].config,
+        crf: 48,
+        encoderPreset: '5',
+        maxResolution: '720',
+      },
+    },
+    {
+      id: 'cp_4k_master',
+      name: '4K Archive Quality',
+      config: {
+        ...PRESETS[0].config,
+        crf: 40,
+        encoderPreset: '5',
+        maxResolution: '2160',
+        maxFps: '60',
+      },
+    },
+  ],
   config: { ...PRESETS[0].config },
   outputMode: 'same_folder',
   subfolderName: 'Squashed',
@@ -30,6 +58,7 @@ const DEFAULT_DEMO_SETTINGS: AppSettings = {
   filenameSuffix: ' [AV1]',
   deleteOriginalAfterVerify: true,
   deleteMode: 'recycle_bin',
+  preserveTimestamps: false,
   neverInflate: true,
   skipAlreadyAv1: true,
   concurrencyMode: 'auto',
@@ -37,6 +66,7 @@ const DEFAULT_DEMO_SETTINGS: AppSettings = {
   preventSleep: true,
   afterFinish: 'nothing',
   checkUpdatesOnStartup: true,
+  listView: { ...DEFAULT_LIST_VIEW_PREFS },
 };
 
 function buildDemoBootstrap(): BootstrapPayload {
@@ -59,7 +89,7 @@ function buildDemoBootstrap(): BootstrapPayload {
         hasSvtAv1Essential: true,
         portableMode: true,
         dataDir: 'D:\\Apps\\SquashBox',
-        appVersion: '1.0.0',
+        appVersion: '1.1.0',
       }
     : {
         cpuName: 'Intel Core i5-10400F',
@@ -75,7 +105,7 @@ function buildDemoBootstrap(): BootstrapPayload {
         hasSvtAv1Essential: true,
         portableMode: true,
         dataDir: 'D:\\Apps\\SquashBox',
-        appVersion: '1.0.0',
+        appVersion: '1.1.0',
       };
 
   if (isIdle) {
@@ -98,6 +128,8 @@ function buildDemoBootstrap(): BootstrapPayload {
         totalSavedBytes: 0,
         batchEtaSec: null,
         pendingPowerAction: null,
+        sortMode: 'default',
+        probingRemaining: 0,
       },
     };
   }
@@ -397,14 +429,40 @@ function buildDemoBootstrap(): BootstrapPayload {
       totalSavedBytes: 5_774_000_000,
       batchEtaSec: isDual ? 1120 : 1890,
       pendingPowerAction: null,
+      sortMode: 'default',
+      probingRemaining: 0,
     },
   };
 }
 
 let demoState: BootstrapPayload | null = null;
+const demoQueueListeners = new Set<(snap: QueueSnapshot) => void>();
+
 function getDemo(): BootstrapPayload {
-  if (!demoState) demoState = buildDemoBootstrap();
+  if (!demoState) {
+    demoState = buildDemoBootstrap();
+    demoState.queue.items.forEach((it, idx) => {
+      it.addedSeq = idx + 1;
+      if (!it.relativeDir) {
+        it.relativeDir = idx % 2 === 0 ? 'ASMR\\Studio Sessions' : 'ASMR\\4K Captures';
+      }
+    });
+  }
   return demoState;
+}
+
+function emitDemoQueue() {
+  const snap = structuredClone(getDemo().queue);
+  for (const cb of demoQueueListeners) cb(snap);
+}
+
+function makeDemoThumbSvg(id: string): string {
+  let h = 0;
+  for (let i = 0; i < id.length; i++) h = (h * 31 + id.charCodeAt(i)) >>> 0;
+  const hue1 = (h % 360);
+  const hue2 = (hue1 + 52) % 360;
+  const svg = `<svg xmlns='http://www.w3.org/2000/svg' width='192' height='108' viewBox='0 0 192 108'><defs><linearGradient id='g' x1='0' y1='0' x2='1' y2='1'><stop offset='0%' stop-color='hsl(${hue1},45%,22%)'/><stop offset='100%' stop-color='hsl(${hue2},40%,11%)'/></linearGradient></defs><rect width='192' height='108' fill='url(#g)'/><rect x='14' y='16' width='164' height='76' rx='4' fill='rgba(255,255,255,0.05)' stroke='rgba(255,255,255,0.12)'/><polygon points='88,42 112,54 88,66' fill='rgba(238,241,246,0.65)'/></svg>`;
+  return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
 }
 
 export const bridge = {
@@ -423,6 +481,8 @@ export const bridge = {
       const d = getDemo();
       d.queue.items = d.queue.items.filter((i) => i.id !== id);
       d.queue.totalCount = d.queue.items.length;
+      d.queue.queuedCount = d.queue.items.filter((i) => i.status === 'queued').length;
+      emitDemoQueue();
       return;
     }
     return invoke('remove_item', { id });
@@ -434,13 +494,97 @@ export const bridge = {
   },
 
   async clearFinished(): Promise<void> {
-    if (!isTauriRuntime()) return;
+    if (!isTauriRuntime()) {
+      const d = getDemo();
+      d.queue.items = d.queue.items.filter(
+        (i) => i.status !== 'done' && i.status !== 'skipped' && i.status !== 'error' && i.status !== 'cancelled',
+      );
+      d.queue.totalCount = d.queue.items.length;
+      d.queue.doneCount = 0;
+      d.queue.skippedCount = 0;
+      d.queue.errorCount = 0;
+      emitDemoQueue();
+      return;
+    }
     return invoke('clear_finished');
   },
 
   async clearAll(): Promise<void> {
-    if (!isTauriRuntime()) return;
+    if (!isTauriRuntime()) {
+      const d = getDemo();
+      d.queue.items = [];
+      d.queue.totalCount = 0;
+      d.queue.queuedCount = 0;
+      d.queue.doneCount = 0;
+      d.queue.skippedCount = 0;
+      d.queue.errorCount = 0;
+      d.queue.sortMode = 'default';
+      emitDemoQueue();
+      return;
+    }
     return invoke('clear_all');
+  },
+
+  async sortQueue(mode: QueueSortMode): Promise<void> {
+    if (!isTauriRuntime()) {
+      const d = getDemo();
+      d.queue.sortMode = mode;
+      const cfg = d.settings.config;
+      if (mode === 'default') {
+        d.queue.items.sort((a, b) => (a.addedSeq ?? 0) - (b.addedSeq ?? 0));
+      } else {
+        const active = d.queue.items.filter(
+          (i) => i.status === 'probing' || i.status === 'encoding' || i.status === 'verifying',
+        );
+        const queued = d.queue.items.filter((i) => i.status === 'queued');
+        const finished = d.queue.items.filter(
+          (i) => i.status === 'done' || i.status === 'skipped' || i.status === 'error' || i.status === 'cancelled',
+        );
+        queued.sort((a, b) => {
+          if (mode === 'largest_size') return b.inputSizeBytes - a.inputSizeBytes;
+          if (mode === 'smallest_size') return a.inputSizeBytes - b.inputSizeBytes;
+          if (mode === 'name_asc') return a.fileName.localeCompare(b.fileName, undefined, { numeric: true });
+          if (mode === 'highest_bitrate') return (b.probe?.bitrateKbps ?? 0) - (a.probe?.bitrateKbps ?? 0);
+          if (mode === 'longest_duration') return (b.probe?.durationSec ?? 0) - (a.probe?.durationSec ?? 0);
+          if (mode === 'shortest_duration') return (a.probe?.durationSec ?? 0) - (b.probe?.durationSec ?? 0);
+          const ma = a.probe ? computeEfficiencyJs(a.probe, cfg) : { bloatRatio: 0, estSavableBytes: 0 };
+          const mb = b.probe ? computeEfficiencyJs(b.probe, cfg) : { bloatRatio: 0, estSavableBytes: 0 };
+          if (mode === 'most_savings') return mb.estSavableBytes - ma.estSavableBytes;
+          return mb.bloatRatio - ma.bloatRatio;
+        });
+        d.queue.items = [...active, ...queued, ...finished];
+      }
+      emitDemoQueue();
+      return;
+    }
+    return invoke('sort_queue', { mode });
+  },
+
+  async removeAlreadyAv1(): Promise<number> {
+    if (!isTauriRuntime()) {
+      const d = getDemo();
+      const before = d.queue.items.length;
+      d.queue.items = d.queue.items.filter(
+        (i) => i.status !== 'queued' || !(i.probe?.videoCodec === 'av1' && (i.probe.encodedBySquash || i.probe.bitrateKbps <= 1150)),
+      );
+      d.queue.totalCount = d.queue.items.length;
+      d.queue.queuedCount = d.queue.items.filter((i) => i.status === 'queued').length;
+      emitDemoQueue();
+      return before - d.queue.items.length;
+    }
+    return invoke<number>('remove_already_av1');
+  },
+
+  async getThumbnail(itemId: string): Promise<string | null> {
+    if (!isTauriRuntime()) {
+      return makeDemoThumbSvg(itemId);
+    }
+    return invoke<string | null>('get_thumbnail', { itemId });
+  },
+
+  async clearThumbnailCache(): Promise<number> {
+    if (!isTauriRuntime()) return 0;
+    return invoke<number>('clear_thumbnail_cache');
   },
 
   async startQueue(): Promise<void> {
@@ -583,8 +727,18 @@ export const bridge = {
   },
 
   async onQueueState(cb: (snap: QueueSnapshot) => void): Promise<UnlistenFn> {
-    if (!isTauriRuntime()) return () => {};
+    if (!isTauriRuntime()) {
+      demoQueueListeners.add(cb);
+      return () => {
+        demoQueueListeners.delete(cb);
+      };
+    }
     return listen<QueueSnapshot>('queue-state', (e) => cb(e.payload));
+  },
+
+  async onWorkerProgress(cb: (ev: WorkerProgressEvent) => void): Promise<UnlistenFn> {
+    if (!isTauriRuntime()) return () => {};
+    return listen<WorkerProgressEvent>('worker-progress', (e) => cb(e.payload));
   },
 
   async onTaskProgress(cb: (ev: TaskProgressEvent) => void): Promise<UnlistenFn> {

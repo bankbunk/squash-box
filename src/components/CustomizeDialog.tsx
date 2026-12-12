@@ -1,30 +1,156 @@
-import { useId, useRef } from 'react';
-import { X } from 'lucide-react';
+import { useEffect, useId, useRef, useState } from 'react';
+import { Bookmark, Check, Pencil, Plus, Save, Trash2, X } from 'lucide-react';
+import { configsEqual, describeConfigShort } from '../lib/format';
 import { useModalDialog } from '../lib/useModalDialog';
-import type { AppSettings, EncoderConfig } from '../types';
+import { PRESETS, type AppSettings, type CustomPreset, type EncoderConfig } from '../types';
 
 interface CustomizeDialogProps {
   open: boolean;
+  startSaveMode?: boolean;
   settings: AppSettings;
   onChange: (next: AppSettings) => void;
+  onNotify: (msg: string, kind?: 'ok' | 'err') => void;
   onClose: () => void;
 }
 
-export function CustomizeDialog({ open, settings, onChange, onClose }: CustomizeDialogProps) {
+export function CustomizeDialog({
+  open,
+  startSaveMode = false,
+  settings,
+  onChange,
+  onNotify,
+  onClose,
+}: CustomizeDialogProps) {
   const ref = useRef<HTMLDialogElement>(null);
+  const nameInputRef = useRef<HTMLInputElement>(null);
   const titleId = useId();
   useModalDialog(ref, open, onClose, true);
+
+  const [nameMode, setNameMode] = useState<'none' | 'save_new' | 'rename'>('none');
+  const [draftName, setDraftName] = useState('');
 
   const cfg = settings.config;
   const isAv1 = cfg.videoCodec === 'libsvtav1';
   const isAudioOnly = cfg.videoCodec === 'none';
 
+  const activeCustom =
+    settings.presetId === 'custom' && settings.activeCustomPresetId
+      ? settings.customPresets.find((p) => p.id === settings.activeCustomPresetId) ?? null
+      : null;
+
+  const isModified = activeCustom != null && !configsEqual(cfg, activeCustom.config);
+
+  const activeBuiltin =
+    settings.presetId !== 'custom'
+      ? PRESETS.find((p) => p.id === settings.presetId) ?? null
+      : null;
+
+  useEffect(() => {
+    if (open && startSaveMode) {
+      setNameMode('save_new');
+      setDraftName('');
+      window.setTimeout(() => nameInputRef.current?.focus(), 30);
+    } else if (!open) {
+      setNameMode('none');
+      setDraftName('');
+    }
+  }, [open, startSaveMode]);
+
   const patchConfig = (partial: Partial<EncoderConfig>) => {
     onChange({
       ...settings,
       presetId: 'custom',
+      // Keep activeCustomPresetId attached while tweaking so user can 1-click Update or Save as New
+      activeCustomPresetId: activeCustom ? activeCustom.id : null,
       config: { ...cfg, ...partial },
     });
+  };
+
+  const openSaveNew = () => {
+    setNameMode('save_new');
+    setDraftName('');
+    window.setTimeout(() => nameInputRef.current?.focus(), 20);
+  };
+
+  const openRename = () => {
+    if (!activeCustom) return;
+    setNameMode('rename');
+    setDraftName(activeCustom.name);
+    window.setTimeout(() => {
+      nameInputRef.current?.focus();
+      nameInputRef.current?.select();
+    }, 20);
+  };
+
+  const commitName = () => {
+    const trimmed = draftName.trim();
+    if (!trimmed) {
+      onNotify('Enter a preset name first.', 'err');
+      return;
+    }
+
+    if (nameMode === 'rename' && activeCustom) {
+      const nextList = settings.customPresets.map((p) =>
+        p.id === activeCustom.id ? { ...p, name: trimmed } : p,
+      );
+      onChange({ ...settings, customPresets: nextList });
+      onNotify(`Renamed preset to "${trimmed}"`);
+      setNameMode('none');
+      return;
+    }
+
+    const dup = settings.customPresets.find(
+      (p) => p.name.toLowerCase() === trimmed.toLowerCase(),
+    );
+    if (dup) {
+      const nextList = settings.customPresets.map((p) =>
+        p.id === dup.id ? { ...p, name: trimmed, config: { ...cfg } } : p,
+      );
+      onChange({
+        ...settings,
+        presetId: 'custom',
+        activeCustomPresetId: dup.id,
+        customPresets: nextList,
+      });
+      onNotify(`Updated existing preset "${trimmed}"`);
+    } else {
+      const id = `cp_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+      const created: CustomPreset = { id, name: trimmed, config: { ...cfg } };
+      onChange({
+        ...settings,
+        presetId: 'custom',
+        activeCustomPresetId: id,
+        customPresets: [...settings.customPresets, created],
+      });
+      onNotify(`Saved preset "${trimmed}"`);
+    }
+    setNameMode('none');
+    setDraftName('');
+  };
+
+  const updateActiveCustom = () => {
+    if (!activeCustom) return;
+    const nextList = settings.customPresets.map((p) =>
+      p.id === activeCustom.id ? { ...p, config: { ...cfg } } : p,
+    );
+    onChange({
+      ...settings,
+      presetId: 'custom',
+      activeCustomPresetId: activeCustom.id,
+      customPresets: nextList,
+    });
+    onNotify(`Updated "${activeCustom.name}"`);
+  };
+
+  const deleteActiveCustom = () => {
+    if (!activeCustom) return;
+    const nextList = settings.customPresets.filter((p) => p.id !== activeCustom.id);
+    onChange({
+      ...settings,
+      activeCustomPresetId: null,
+      customPresets: nextList,
+    });
+    onNotify(`Deleted preset "${activeCustom.name}"`);
   };
 
   return (
@@ -48,6 +174,107 @@ export function CustomizeDialog({ open, settings, onChange, onClose }: Customize
       </div>
 
       <div className="dlg-body scroller">
+        <div className="preset-bar">
+          {nameMode !== 'none' ? (
+            <div className="preset-name-form">
+              <input
+                ref={nameInputRef}
+                className="input"
+                value={draftName}
+                maxLength={48}
+                placeholder={
+                  nameMode === 'rename'
+                    ? 'New preset name…'
+                    : 'Preset name (e.g. ASMR 720p CRF 48)…'
+                }
+                onChange={(e) => setDraftName(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    commitName();
+                  } else if (e.key === 'Escape') {
+                    e.stopPropagation();
+                    setNameMode('none');
+                  }
+                }}
+              />
+              <button type="button" className="btn btn-sm btn-primary" onClick={commitName}>
+                <Check size={12} />
+                <span>{nameMode === 'rename' ? 'Rename' : 'Save'}</span>
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm btn-ghost"
+                onClick={() => setNameMode('none')}
+              >
+                Cancel
+              </button>
+            </div>
+          ) : (
+            <div className="preset-bar-row">
+              <div className="preset-bar-info">
+                <span className="preset-bar-label">
+                  <Bookmark size={12} color={activeCustom ? '#34d399' : '#9ba4b5'} />
+                  <span>
+                    {activeCustom
+                      ? activeCustom.name
+                      : activeBuiltin
+                        ? `Built-in: ${activeBuiltin.name}`
+                        : 'Unsaved Custom'}
+                  </span>
+                  {isModified && <span className="badge amber">Modified</span>}
+                </span>
+                <span className="field-hint mono">{describeConfigShort(cfg)}</span>
+              </div>
+
+              <div className="preset-bar-actions">
+                {activeCustom && isModified && (
+                  <button
+                    type="button"
+                    className="btn btn-xs btn-primary"
+                    onClick={updateActiveCustom}
+                    title={`Overwrite "${activeCustom.name}" with current settings`}
+                  >
+                    <Save size={11} />
+                    <span>Update</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className={`btn btn-xs ${!activeCustom ? 'btn-primary' : ''}`}
+                  onClick={openSaveNew}
+                  title="Save these encoder settings as a reusable named preset"
+                >
+                  <Plus size={11} />
+                  <span>Save as Preset</span>
+                </button>
+                {activeCustom && (
+                  <>
+                    <button
+                      type="button"
+                      className="btn btn-xs btn-ghost"
+                      onClick={openRename}
+                      title="Rename this saved preset"
+                      aria-label="Rename preset"
+                    >
+                      <Pencil size={11} />
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-xs btn-ghost"
+                      onClick={deleteActiveCustom}
+                      title="Delete this saved preset"
+                      aria-label="Delete preset"
+                    >
+                      <Trash2 size={11} color="#fda4af" />
+                    </button>
+                  </>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+
         <div className="form-grid">
           <label className="field">
             <span className="field-label">Video Encoder</span>
@@ -274,7 +501,7 @@ export function CustomizeDialog({ open, settings, onChange, onClose }: Customize
       </div>
 
       <div className="dlg-foot">
-        <span className="field-hint">Changes are automatically saved in settings.json</span>
+        <span className="field-hint">Saved presets persist in portable settings.json</span>
         <button type="button" className="btn btn-primary" onClick={onClose} data-autofocus>
           Done
         </button>

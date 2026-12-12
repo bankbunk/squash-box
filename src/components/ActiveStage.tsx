@@ -1,5 +1,7 @@
+import { useEffect, useState } from 'react';
 import {
   FileVideo,
+  Film,
   FolderPlus,
   Pause,
   Play,
@@ -9,12 +11,14 @@ import {
   Upload,
 } from 'lucide-react';
 import { describePipeline, formatBytes, formatDuration, formatEta } from '../lib/format';
+import { getCachedThumb, requestThumb } from '../lib/thumbCache';
 import type { ActiveWorkerState, AppSettings, QueueSnapshot } from '../types';
 
 interface ActiveStageProps {
   queue: QueueSnapshot;
   settings: AppSettings;
   ffmpegAvailable: boolean;
+  thumbEpoch: number;
   onAddFiles: () => void;
   onAddFolder: () => void;
   onStart: () => void;
@@ -25,15 +29,58 @@ interface ActiveStageProps {
   onSkipWorker: (workerId: number) => void;
 }
 
+function WorkerThumbnail({
+  itemId,
+  inputSize,
+  thumbEpoch,
+}: {
+  itemId: string;
+  inputSize: number;
+  thumbEpoch: number;
+}) {
+  const key = `${thumbEpoch}:${itemId}:q:${inputSize}`;
+  const [src, setSrc] = useState<string | null | undefined>(() => getCachedThumb(key));
+
+  useEffect(() => {
+    const cached = getCachedThumb(key);
+    if (cached !== undefined) {
+      setSrc(cached);
+      return;
+    }
+    let alive = true;
+    const cancel = requestThumb(key, itemId, (url) => {
+      if (alive) setSrc(url);
+    });
+    return () => {
+      alive = false;
+      cancel();
+    };
+  }, [key, itemId]);
+
+  return (
+    <div className="worker-thumb" aria-hidden="true">
+      {src ? (
+        <img src={src} alt="" decoding="async" draggable={false} />
+      ) : (
+        <Film size={14} className="q-thumb-ph" />
+      )}
+    </div>
+  );
+}
+
 function WorkerCard({
   worker,
   multi,
+  showThumb,
+  thumbEpoch,
   onTogglePause,
   onSkip,
   onStop,
 }: {
   worker: ActiveWorkerState;
   multi: boolean;
+  showThumb: boolean;
+  thumbEpoch: number;
   onTogglePause: () => void;
   onSkip: () => void;
   onStop?: () => void;
@@ -74,6 +121,13 @@ function WorkerCard({
   return (
     <div className={cls}>
       <div className="worker-head">
+        {showThumb && (
+          <WorkerThumbnail
+            itemId={worker.itemId}
+            inputSize={worker.inputSizeBytes}
+            thumbEpoch={thumbEpoch}
+          />
+        )}
         <div className="worker-title-wrap">
           <div className="row" style={{ gap: 7, minWidth: 0 }}>
             <span className={dotCls} />
@@ -179,6 +233,7 @@ export function ActiveStage({
   queue,
   settings,
   ffmpegAvailable,
+  thumbEpoch,
   onAddFiles,
   onAddFolder,
   onStart,
@@ -212,6 +267,8 @@ export function ActiveStage({
               key={w.workerId}
               worker={w}
               multi={multi}
+              showThumb={settings.listView.showActiveThumb}
+              thumbEpoch={thumbEpoch}
               onTogglePause={() => onToggleWorkerPause(w.workerId)}
               onSkip={() => onSkipWorker(w.workerId)}
               onStop={!multi ? onStopAll : undefined}

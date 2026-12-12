@@ -1,8 +1,10 @@
 mod engine;
+mod fast_probe;
 mod ffmpeg;
 mod models;
 mod paths;
 mod system;
+mod thumbs;
 mod updater;
 mod win_native;
 
@@ -12,7 +14,8 @@ use tauri::{AppHandle, Manager, State, WindowEvent};
 
 use crate::engine::EngineHandle;
 use crate::models::{
-    AppSettings, BootstrapPayload, FfmpegUpdateInfo, FfmpegUpdateResult, QueueSnapshot, UpdateInfo,
+    AppSettings, BootstrapPayload, FfmpegUpdateInfo, FfmpegUpdateResult, QueueSnapshot,
+    QueueSortMode, UpdateInfo,
 };
 use crate::paths::AppPaths;
 
@@ -61,6 +64,37 @@ async fn clear_finished(app: AppHandle, engine: State<'_, EngineHandle>) -> Resu
 #[tauri::command]
 async fn clear_all(app: AppHandle, engine: State<'_, EngineHandle>) -> Result<(), String> {
     engine.clear_all(&app).await
+}
+
+#[tauri::command]
+async fn sort_queue(
+    app: AppHandle,
+    engine: State<'_, EngineHandle>,
+    mode: QueueSortMode,
+) -> Result<(), String> {
+    engine.sort_queue(&app, mode).await;
+    Ok(())
+}
+
+#[tauri::command]
+async fn remove_already_av1(
+    app: AppHandle,
+    engine: State<'_, EngineHandle>,
+) -> Result<usize, String> {
+    Ok(engine.remove_already_av1(&app).await)
+}
+
+#[tauri::command]
+async fn get_thumbnail(
+    engine: State<'_, EngineHandle>,
+    item_id: String,
+) -> Result<Option<String>, String> {
+    engine.get_thumbnail(&item_id).await
+}
+
+#[tauri::command]
+async fn clear_thumbnail_cache(engine: State<'_, EngineHandle>) -> Result<usize, String> {
+    engine.clear_thumbnail_cache()
 }
 
 #[tauri::command]
@@ -120,7 +154,11 @@ async fn reset_settings(
     app: AppHandle,
     engine: State<'_, EngineHandle>,
 ) -> Result<AppSettings, String> {
-    engine.update_settings(&app, AppSettings::default()).await
+    // Preserve user's saved custom presets so Reset Defaults never wipes their preset library
+    let existing = engine.get_settings().await;
+    let mut defaults = AppSettings::default();
+    defaults.custom_presets = existing.custom_presets;
+    engine.update_settings(&app, defaults).await
 }
 
 #[tauri::command]
@@ -213,6 +251,10 @@ pub fn run() {
             requeue_item,
             clear_finished,
             clear_all,
+            sort_queue,
+            remove_already_av1,
+            get_thumbnail,
+            clear_thumbnail_cache,
             start_queue,
             pause_all,
             resume_all,

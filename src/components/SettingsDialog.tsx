@@ -41,6 +41,7 @@ interface SettingsDialogProps {
   onInstallUpdate: () => void;
   onCheckFfmpeg: () => void;
   onUpdateFfmpeg: () => void;
+  onClearThumbCache: () => void;
   onClose: () => void;
 }
 
@@ -62,6 +63,7 @@ export function SettingsDialog({
   onInstallUpdate,
   onCheckFfmpeg,
   onUpdateFfmpeg,
+  onClearThumbCache,
   onClose,
 }: SettingsDialogProps) {
   const ref = useRef<HTMLDialogElement>(null);
@@ -162,9 +164,15 @@ export function SettingsDialog({
                   <input
                     className="input mono"
                     value={settings.filenameSuffix}
+                    disabled={settings.outputMode === 'same_folder' && settings.deleteOriginalAfterVerify}
                     onChange={(e) => patch({ filenameSuffix: e.target.value })}
                     placeholder=" [AV1]"
                   />
+                  {settings.outputMode === 'same_folder' && settings.deleteOriginalAfterVerify && (
+                    <span className="field-hint" style={{ color: '#34d399' }}>
+                      Disabled during in-place replace — output keeps exact original name.
+                    </span>
+                  )}
                 </label>
               )}
             </div>
@@ -211,21 +219,41 @@ export function SettingsDialog({
               </label>
 
               {settings.deleteOriginalAfterVerify && (
-                <label className="field" style={{ marginTop: 6, paddingLeft: 23 }}>
-                  <span className="field-label">Removal Method</span>
-                  <select
-                    className="select"
-                    value={settings.deleteMode}
-                    onChange={(e) => patch({ deleteMode: e.target.value as DeleteMode })}
-                  >
-                    <option value="recycle_bin">Move to Windows Recycle Bin (Recommended · Undoable)</option>
-                    <option value="permanent">Permanent Delete (Frees disk space immediately)</option>
-                  </select>
-                </label>
+                <>
+                  {settings.outputMode === 'same_folder' && (
+                    <div className="inplace-note">
+                      In-place replacement active: once verified, the compressed video takes the{' '}
+                      <strong>exact original filename and folder</strong> (no{' '}
+                      <code>{settings.filenameSuffix.trim() || '[AV1]'}</code> suffix).
+                    </div>
+                  )}
+                  <label className="field" style={{ marginTop: 6, paddingLeft: 23 }}>
+                    <span className="field-label">Removal Method</span>
+                    <select
+                      className="select"
+                      value={settings.deleteMode}
+                      onChange={(e) => patch({ deleteMode: e.target.value as DeleteMode })}
+                    >
+                      <option value="recycle_bin">Move to Windows Recycle Bin (Recommended · Undoable)</option>
+                      <option value="permanent">Permanent Delete (Frees disk space immediately)</option>
+                    </select>
+                  </label>
+                </>
               )}
             </div>
 
             <div className="stack-sm">
+              <label className="check-line">
+                <input
+                  type="checkbox"
+                  checked={settings.preserveTimestamps}
+                  onChange={(e) => patch({ preserveTimestamps: e.target.checked })}
+                />
+                <span>
+                  Preserve original modified date
+                  <span className="check-desc">Keeps the source file&apos;s Date Modified timestamp on the compressed video so folder sorting stays intact.</span>
+                </span>
+              </label>
               <label className="check-line">
                 <input
                   type="checkbox"
@@ -480,6 +508,12 @@ export function SettingsDialog({
                   {system.dataDir}
                 </span>
               </div>
+              <div className="info-row">
+                <span className="info-k">Portable Cache</span>
+                <span className="info-v">
+                  ./cache (probe index &amp; WebP thumbs)
+                </span>
+              </div>
               <div className="row-between" style={{ marginTop: 4 }}>
                 <label className="check-line">
                   <input
@@ -489,14 +523,24 @@ export function SettingsDialog({
                   />
                   <span>Check for Squash Box updates on startup</span>
                 </label>
-                <button
-                  type="button"
-                  className="btn btn-xs"
-                  onClick={() => bridge.revealPath(system.dataDir)}
-                >
-                  <FolderOpen size={11} />
-                  <span>Open Folder</span>
-                </button>
+                <div className="row">
+                  <button
+                    type="button"
+                    className="btn btn-xs"
+                    onClick={onClearThumbCache}
+                    title="Delete cached WebP thumbnails from ./cache/thumbs"
+                  >
+                    <span>Clear Thumbs</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-xs"
+                    onClick={() => bridge.revealPath(system.dataDir)}
+                  >
+                    <FolderOpen size={11} />
+                    <span>Open Folder</span>
+                  </button>
+                </div>
               </div>
             </div>
           </>
