@@ -50,6 +50,7 @@ struct EngineInner {
     active_worker_tasks: usize,
     items: Vec<QueueItem>,
     next_seq: u64,
+    next_finished_seq: u64,
     sort_mode: QueueSortMode,
     probing_remaining: usize,
     probe_generation: u64,
@@ -75,8 +76,8 @@ pub struct EngineHandle {
 
 impl EngineHandle {
     pub fn new(paths: AppPaths, settings: AppSettings, system: SystemProfile) -> Self {
-        // Restore unfinished queue items cleanly (never resurrect stuck active statuses)
-        let mut items = paths.load_queue();
+        // Restore queue & queue-scoped sort mode cleanly (never resurrect stuck active statuses)
+        let (mut items, mut sort_mode) = paths.load_queue_state();
         for it in &mut items {
             if matches!(
                 it.status,
@@ -89,6 +90,9 @@ impl EngineHandle {
         if items.len() <= 200 {
             items.retain(|it| Path::new(&it.input_path).exists() || it.status == ItemStatus::Done);
         }
+        if items.is_empty() {
+            sort_mode = QueueSortMode::Default;
+        }
         let mut next_seq = items.iter().map(|i| i.added_seq).max().unwrap_or(0) + 1;
         for it in &mut items {
             if it.added_seq == 0 {
@@ -96,6 +100,18 @@ impl EngineHandle {
                 next_seq += 1;
             }
         }
+        let mut next_finished_seq = items.iter().map(|i| i.finished_seq).max().unwrap_or(0) + 1;
+        for it in &mut items {
+            let is_fin = matches!(
+                it.status,
+                ItemStatus::Done | ItemStatus::Skipped | ItemStatus::Error | ItemStatus::Cancelled
+            );
+            if is_fin && it.finished_seq == 0 {
+                it.finished_seq = next_finished_seq;
+                next_finished_seq += 1;
+            }
+        }
+        sort_items_by_mode(&mut items, sort_mode, &settings.config);
 
         let probe_cache = ProbeCache::load(&paths.probe_cache_file());
         let thumbs = Arc::new(ThumbManager::new(paths.thumbs_dir()));
@@ -109,7 +125,8 @@ impl EngineHandle {
                 active_worker_tasks: 0,
                 items,
                 next_seq,
-                sort_mode: QueueSortMode::Default,
+                next_finished_seq,
+                sort_mode,
                 probing_remaining: 0,
                 probe_generation: 0,
                 workers: HashMap::new(),
@@ -245,6 +262,7 @@ impl EngineHandle {
                     original_deleted: false,
                     force_encode: false,
                     added_seq: seq,
+                    finished_seq: 0,
                     mtime_ms,
                     note: None,
                     error: None,
@@ -254,13 +272,11 @@ impl EngineHandle {
                 }
             }
 
-            if guard.sort_mode != QueueSortMode::Default {
-                let mode = guard.sort_mode;
-                let cfg = guard.settings.config.clone();
-                sort_items_by_mode(&mut guard.items, mode, &cfg);
-            }
+            let mode = guard.sort_mode;
+            let cfg = guard.settings.config.clone();
+            sort_items_by_mode(&mut guard.items, mode, &cfg);
             guard.probing_remaining = guard.probing_remaining.saturating_add(to_probe.len());
-            let _ = self.paths.save_queue(&guard.items);
+            let _ = self.paths.save_queue_state(&guard.items, guard.sort_mode);
             (guard.probe_generation, guard.items.len())
         };
 
@@ -297,7 +313,7 @@ impl EngineHandle {
             guard.sort_mode = mode;
             let cfg = guard.settings.config.clone();
             sort_items_by_mode(&mut guard.items, mode, &cfg);
-            let _ = self.paths.save_queue(&guard.items);
+            let _ = self.paths.save_queue_state(&guard.items, guard.sort_mode);
         }
         self.emit_snapshot(app).await;
     }
@@ -317,8 +333,11 @@ impl EngineHandle {
                 }
             });
             let diff = before.saturating_sub(guard.items.len());
+            if guard.items.is_empty() {
+                guard.sort_mode = QueueSortMode::Default;
+            }
             if diff > 0 {
-                let _ = self.paths.save_queue(&guard.items);
+                let _ = self.paths.save_queue_state(&guard.items, guard.sort_mode);
             }
             diff
         };
@@ -368,7 +387,10 @@ impl EngineHandle {
                 }
             }
             guard.items.retain(|i| i.id != id);
-            let _ = self.paths.save_queue(&guard.items);
+            if guard.items.is_empty() {
+                guard.sort_mode = QueueSortMode::Default;
+            }
+            let _ = self.paths.save_queue_state(&guard.items, guard.sort_mode);
         }
         self.emit_snapshot(app).await;
         Ok(())
@@ -388,6 +410,7 @@ impl EngineHandle {
             }
             let was_skipped = it.status == ItemStatus::Skipped;
             it.status = ItemStatus::Queued;
+            it.finished_seq = 0;
             it.error = None;
             it.note = None;
             it.output_path = None;
@@ -398,7 +421,10 @@ impl EngineHandle {
             it.verified = false;
             it.original_deleted = false;
             it.force_encode = was_skipped;
-            let _ = self.paths.save_queue(&guard.items);
+            let mode = guard.sort_mode;
+            let cfg = guard.settings.config.clone();
+            sort_items_by_mode(&mut guard.items, mode, &cfg);
+            let _ = self.paths.save_queue_state(&guard.items, guard.sort_mode);
         }
         self.emit_snapshot(app).await;
         self.wake_workers.notify_waiters();
@@ -414,7 +440,10 @@ impl EngineHandle {
                     ItemStatus::Done | ItemStatus::Skipped | ItemStatus::Error | ItemStatus::Cancelled
                 )
             });
-            let _ = self.paths.save_queue(&guard.items);
+            if guard.items.is_empty() {
+                guard.sort_mode = QueueSortMode::Default;
+            }
+            let _ = self.paths.save_queue_state(&guard.items, guard.sort_mode);
         }
         self.emit_snapshot(app).await;
     }
@@ -429,7 +458,7 @@ impl EngineHandle {
             guard.probe_generation = guard.probe_generation.wrapping_add(1);
             guard.probing_remaining = 0;
             guard.sort_mode = QueueSortMode::Default;
-            let _ = self.paths.save_queue(&guard.items);
+            let _ = self.paths.save_queue_state(&guard.items, guard.sort_mode);
         }
         self.emit_snapshot(app).await;
         Ok(())
@@ -1184,15 +1213,15 @@ async fn run_background_probe(
         let items_to_save = {
             let g = inner.lock().await;
             if g.probe_generation == probe_gen {
-                Some(g.items.clone())
+                Some((g.items.clone(), g.sort_mode))
             } else {
                 None
             }
         };
-        if let Some(items) = items_to_save {
+        if let Some((items, mode)) = items_to_save {
             let paths_save = paths.clone();
             let _ = tokio::task::spawn_blocking(move || {
-                let _ = paths_save.save_queue(&items);
+                let _ = paths_save.save_queue_state(&items, mode);
             })
             .await;
         }
@@ -1222,7 +1251,7 @@ async fn worker_loop(
         let (claimed, items_to_save) = {
             let mut guard = inner.lock().await;
             let save_snapshot = if completed_any_in_loop {
-                Some(guard.items.clone())
+                Some((guard.items.clone(), guard.sort_mode))
             } else {
                 None
             };
@@ -1294,10 +1323,10 @@ async fn worker_loop(
             }
         };
 
-        if let Some(items_snap) = items_to_save {
+        if let Some((items_snap, mode)) = items_to_save {
             let paths_save = paths.clone();
             tokio::task::spawn_blocking(move || {
-                let _ = paths_save.save_queue(&items_snap);
+                let _ = paths_save.save_queue_state(&items_snap, mode);
             });
         }
 
@@ -1355,7 +1384,7 @@ async fn worker_loop(
             guard.stopping = false;
             guard.stop_after_current = false;
             set_sleep_prevention(false);
-            let _ = paths.save_queue(&guard.items);
+            let _ = paths.save_queue_state(&guard.items, guard.sort_mode);
 
             if !was_stopped && guard.session_completed_ok > 0 {
                 match guard.settings.after_finish {
@@ -1855,8 +1884,11 @@ async fn process_one_item(
 
     let mut g = inner.lock().await;
     g.session_completed_ok += 1;
+    let fseq = g.next_finished_seq;
+    g.next_finished_seq += 1;
     if let Some(it) = g.items.iter_mut().find(|i| i.id == item.id) {
         it.status = ItemStatus::Done;
+        it.finished_seq = fseq;
         it.output_path = Some(final_path.to_string_lossy().to_string());
         it.output_size_bytes = Some(out_probe.size_bytes);
         it.saved_bytes = Some(saved_bytes);
@@ -1870,6 +1902,7 @@ async fn process_one_item(
             Some(notes.join(" · "))
         };
     }
+    repartition_finished(&mut g.items);
 }
 
 async fn delete_file_with_retry(path: &Path, mode: &DeleteMode) -> Result<(), String> {
@@ -1926,20 +1959,51 @@ async fn move_file_safe_retry(from: &Path, to: &Path) -> Result<(), String> {
     copy_res.map_err(|e| format!("{last_err}; {e}"))
 }
 
+/// Keeps canonical [Active, Queued (in current order), Finished (newest-finished-first)] partition
+/// without re-sorting queued items or scrambling finished items.
+fn repartition_finished(items: &mut Vec<QueueItem>) {
+    let mut active = Vec::new();
+    let mut queued = Vec::new();
+    let mut finished = Vec::new();
+    for it in items.drain(..) {
+        match it.status {
+            ItemStatus::Probing | ItemStatus::Encoding | ItemStatus::Verifying => active.push(it),
+            ItemStatus::Queued => queued.push(it),
+            _ => finished.push(it),
+        }
+    }
+    finished.sort_by(|a, b| {
+        b.finished_seq
+            .cmp(&a.finished_seq)
+            .then_with(|| a.added_seq.cmp(&b.added_seq))
+    });
+    items.extend(active);
+    items.extend(queued);
+    items.extend(finished);
+}
+
 async fn finish_item_error(inner: &Arc<Mutex<EngineInner>>, id: &str, msg: &str) {
     let mut g = inner.lock().await;
+    let fseq = g.next_finished_seq;
+    g.next_finished_seq += 1;
     if let Some(it) = g.items.iter_mut().find(|i| i.id == id) {
         it.status = ItemStatus::Error;
+        it.finished_seq = fseq;
         it.error = Some(msg.to_string());
     }
+    repartition_finished(&mut g.items);
 }
 
 async fn finish_item_skipped(inner: &Arc<Mutex<EngineInner>>, id: &str, reason: &str) {
     let mut g = inner.lock().await;
+    let fseq = g.next_finished_seq;
+    g.next_finished_seq += 1;
     if let Some(it) = g.items.iter_mut().find(|i| i.id == id) {
         it.status = ItemStatus::Skipped;
+        it.finished_seq = fseq;
         it.note = Some(reason.to_string());
     }
+    repartition_finished(&mut g.items);
 }
 
 async fn emit_worker_progress(inner: &Arc<Mutex<EngineInner>>, app: &AppHandle) {

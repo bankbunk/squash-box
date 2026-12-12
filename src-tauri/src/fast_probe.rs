@@ -778,11 +778,6 @@ fn cmp_f64_asc(a: f64, b: f64) -> Ordering {
 }
 
 pub fn sort_items_by_mode(items: &mut Vec<QueueItem>, mode: QueueSortMode, config: &EncoderConfig) {
-    if mode == QueueSortMode::Default {
-        items.sort_by_key(|it| it.added_seq);
-        return;
-    }
-
     let mut active = Vec::new();
     let mut queued = Vec::new();
     let mut finished = Vec::new();
@@ -795,8 +790,17 @@ pub fn sort_items_by_mode(items: &mut Vec<QueueItem>, mode: QueueSortMode, confi
         }
     }
 
+    // Finished items are NEVER reordered by queue sort — always newest-finished-first
+    finished.sort_by(|a, b| {
+        b.finished_seq
+            .cmp(&a.finished_seq)
+            .then_with(|| a.added_seq.cmp(&b.added_seq))
+    });
+
     match mode {
-        QueueSortMode::Default => {}
+        QueueSortMode::Default => {
+            queued.sort_by_key(|it| it.added_seq);
+        }
         QueueSortMode::MostInefficient => {
             queued.sort_by(|a, b| {
                 let pa = a.probe.as_ref().map(|p| compute_efficiency_metrics(p, config));
@@ -1074,5 +1078,48 @@ mod tests {
         assert_eq!(natural_cmp("ep2.mp4", "ep10.mp4"), Ordering::Less);
         assert_eq!(natural_cmp("Video 10.mp4", "video 2.mp4"), Ordering::Greater);
         assert_eq!(natural_cmp("same.mp4", "SAME.mp4"), Ordering::Equal);
+    }
+
+    #[test]
+    fn sort_never_reorders_finished_items_and_keeps_newest_first() {
+        let cfg = EncoderConfig::for_preset(&PresetId::Av1Essential);
+        let mk = |id: &str, name: &str, status: ItemStatus, size: u64, added: u64, fin: u64| QueueItem {
+            id: id.into(),
+            input_path: format!("C:\\v\\{name}"),
+            file_name: name.into(),
+            relative_dir: String::new(),
+            input_size_bytes: size,
+            probe: None,
+            status,
+            output_path: None,
+            output_size_bytes: None,
+            saved_bytes: None,
+            saved_pct: None,
+            elapsed_sec: None,
+            verified: false,
+            original_deleted: false,
+            force_encode: false,
+            added_seq: added,
+            finished_seq: fin,
+            mtime_ms: 0,
+            note: None,
+            error: None,
+        };
+
+        let mut items = vec![
+            mk("done_old", "zzz_huge.mp4", ItemStatus::Done, 9_000_000_000, 1, 1),
+            mk("q_small", "small.mp4", ItemStatus::Queued, 100_000_000, 2, 0),
+            mk("act", "active.mp4", ItemStatus::Encoding, 500_000_000, 3, 0),
+            mk("done_new", "aaa_tiny.mp4", ItemStatus::Done, 50_000_000, 4, 2),
+            mk("q_big", "big.mp4", ItemStatus::Queued, 2_000_000_000, 5, 0),
+        ];
+
+        sort_items_by_mode(&mut items, QueueSortMode::LargestSize, &cfg);
+        let ids: Vec<&str> = items.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids, vec!["act", "q_big", "q_small", "done_new", "done_old"]);
+
+        sort_items_by_mode(&mut items, QueueSortMode::Default, &cfg);
+        let ids_def: Vec<&str> = items.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids_def, vec!["act", "q_small", "q_big", "done_new", "done_old"]);
     }
 }

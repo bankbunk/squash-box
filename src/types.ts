@@ -145,6 +145,7 @@ export interface QueueItem {
   originalDeleted: boolean;
   forceEncode?: boolean;
   addedSeq?: number;
+  finishedSeq?: number;
   mtimeMs?: number;
   note: string | null;
   error: string | null;

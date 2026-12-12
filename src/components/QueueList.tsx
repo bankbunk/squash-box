@@ -53,6 +53,8 @@ interface QueueListProps {
   onClearAll: () => void;
 }
 
+type StatusFilter = 'all' | 'done' | 'skipped' | 'error';
+
 const ROW_HEIGHTS: Record<RowDensity, number> = {
   compact: 46,
   normal: 58,
@@ -409,8 +411,23 @@ export function QueueList({
   const [viewportHeight, setViewportHeight] = useState(360);
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
   const [statusAnnouncement, setStatusAnnouncement] = useState('');
   const rafRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (statusFilter === 'done' && queue.doneCount === 0) setStatusFilter('all');
+    else if (statusFilter === 'skipped' && queue.skippedCount === 0) setStatusFilter('all');
+    else if (statusFilter === 'error' && queue.errorCount === 0) setStatusFilter('all');
+  }, [statusFilter, queue.doneCount, queue.skippedCount, queue.errorCount]);
+
+  const toggleStatusFilter = useCallback((next: StatusFilter) => {
+    setStatusFilter((prev) => (prev === next ? 'all' : next));
+    if (scrollerRef.current) {
+      scrollerRef.current.scrollTop = 0;
+      setScrollTop(0);
+    }
+  }, []);
 
   const rowHeight = ROW_HEIGHTS[listView.density] ?? ROW_HEIGHTS.normal;
 
@@ -444,15 +461,24 @@ export function QueueList({
   }, []);
 
   const filteredItems = useMemo(() => {
+    let list = queue.items;
+    if (statusFilter === 'done') {
+      list = list.filter((it) => it.status === 'done');
+    } else if (statusFilter === 'skipped') {
+      list = list.filter((it) => it.status === 'skipped');
+    } else if (statusFilter === 'error') {
+      list = list.filter((it) => it.status === 'error' || it.status === 'cancelled');
+    }
     const q = searchQuery.trim().toLowerCase();
-    if (!q) return queue.items;
-    return queue.items.filter(
+    if (!q) return list;
+    return list.filter(
       (it) =>
         it.fileName.toLowerCase().includes(q) ||
+        (it.outputPath && it.outputPath.toLowerCase().includes(q)) ||
         it.relativeDir.toLowerCase().includes(q) ||
         (it.probe?.videoCodec && it.probe.videoCodec.toLowerCase().includes(q)),
     );
-  }, [queue.items, searchQuery]);
+  }, [queue.items, statusFilter, searchQuery]);
 
   // Keep scrollTop within bounds when items shrink or row height changes
   useEffect(() => {
@@ -493,6 +519,7 @@ export function QueueList({
   const handleSelectSort = (mode: QueueSortMode) => {
     const meta = SORT_OPTIONS.find((s) => s.id === mode);
     onSort(mode);
+    setStatusFilter('all');
     sortPop.close();
     if (scrollerRef.current) {
       scrollerRef.current.scrollTop = 0;
@@ -511,10 +538,21 @@ export function QueueList({
 
       <div className="queue-head">
         <div className="queue-head-left">
-          <span className="queue-title">
-            Queue ({searchQuery.trim() ? `${filteredItems.length} / ` : ''}
-            {queue.totalCount.toLocaleString()})
-          </span>
+          {statusFilter !== 'all' ? (
+            <button
+              type="button"
+              className="queue-title queue-title-btn"
+              onClick={() => toggleStatusFilter('all')}
+              title="Showing filtered view — click to show all queue items"
+            >
+              Queue ({filteredItems.length.toLocaleString()} / {queue.totalCount.toLocaleString()})
+            </button>
+          ) : (
+            <span className="queue-title">
+              Queue ({searchQuery.trim() ? `${filteredItems.length.toLocaleString()} / ` : ''}
+              {queue.totalCount.toLocaleString()})
+            </span>
+          )}
           <span className="badge">{formatBytes(queue.totalInputBytes)}</span>
           {queue.probingRemaining > 0 && (
             <span className="badge cyan" title="Inspecting video metadata in background">
@@ -523,16 +561,50 @@ export function QueueList({
             </span>
           )}
           {queue.doneCount > 0 && (
-            <span className="badge green">
+            <button
+              type="button"
+              className={`badge green badge-btn ${statusFilter === 'done' ? 'active' : ''}`}
+              aria-pressed={statusFilter === 'done'}
+              onClick={() => toggleStatusFilter('done')}
+              title={
+                statusFilter === 'done'
+                  ? 'Showing completed videos only — click to show all'
+                  : 'Click to filter completed videos'
+              }
+            >
               {queue.doneCount} done
               {queue.totalSavedBytes > 0 ? ` · −${formatBytes(queue.totalSavedBytes)}` : ''}
-            </span>
+            </button>
           )}
           {queue.skippedCount > 0 && (
-            <span className="badge amber">{queue.skippedCount} skipped</span>
+            <button
+              type="button"
+              className={`badge amber badge-btn ${statusFilter === 'skipped' ? 'active' : ''}`}
+              aria-pressed={statusFilter === 'skipped'}
+              onClick={() => toggleStatusFilter('skipped')}
+              title={
+                statusFilter === 'skipped'
+                  ? 'Showing skipped videos only — click to show all'
+                  : 'Click to filter skipped videos'
+              }
+            >
+              {queue.skippedCount} skipped
+            </button>
           )}
           {queue.errorCount > 0 && (
-            <span className="badge rose">{queue.errorCount} failed</span>
+            <button
+              type="button"
+              className={`badge rose badge-btn ${statusFilter === 'error' ? 'active' : ''}`}
+              aria-pressed={statusFilter === 'error'}
+              onClick={() => toggleStatusFilter('error')}
+              title={
+                statusFilter === 'error'
+                  ? 'Showing failed videos only — click to show all'
+                  : 'Click to filter failed videos'
+              }
+            >
+              {queue.errorCount} failed
+            </button>
           )}
         </div>
 
@@ -593,7 +665,7 @@ export function QueueList({
               style={sortPop.triggerStyle}
               aria-expanded={sortPop.open}
               aria-controls={sortPop.popoverId}
-              title={`Queue priority order: ${currentSortMeta.label} (resets to Default on next app launch)`}
+              title={`Queue priority order: ${currentSortMeta.label} (saved with queue · resets on Clear All · completed items untouched)`}
             >
               <ArrowUpDown size={11} />
               <span>{isCustomSort ? currentSortMeta.shortLabel : 'Sort'}</span>
@@ -611,7 +683,9 @@ export function QueueList({
                 <span className="pop-section-label" style={{ padding: 0 }}>
                   Queue Order
                 </span>
-                <span className="pop-session-note">Session only</span>
+                <span className="pop-session-note" title="Persisted with this queue and reset to Default when cleared. Completed videos are never reordered.">
+                  Saved with queue
+                </span>
               </div>
 
               <div className="pop-list">
@@ -826,7 +900,9 @@ export function QueueList({
       >
         {filteredItems.length === 0 ? (
           <div className="q-empty-filter">
-            No queue items match &ldquo;{searchQuery}&rdquo;
+            {searchQuery.trim()
+              ? `No ${statusFilter === 'all' ? 'queue' : statusFilter} items match “${searchQuery}”`
+              : `No ${statusFilter} items in queue`}
           </div>
         ) : (
           <div style={{ height: totalListHeight, position: 'relative', flexShrink: 0 }}>

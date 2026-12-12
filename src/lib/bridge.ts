@@ -532,16 +532,18 @@ export const bridge = {
       const d = getDemo();
       d.queue.sortMode = mode;
       const cfg = d.settings.config;
-      if (mode === 'default') {
-        d.queue.items.sort((a, b) => (a.addedSeq ?? 0) - (b.addedSeq ?? 0));
-      } else {
-        const active = d.queue.items.filter(
-          (i) => i.status === 'probing' || i.status === 'encoding' || i.status === 'verifying',
-        );
-        const queued = d.queue.items.filter((i) => i.status === 'queued');
-        const finished = d.queue.items.filter(
+      const active = d.queue.items.filter(
+        (i) => i.status === 'probing' || i.status === 'encoding' || i.status === 'verifying',
+      );
+      const queued = d.queue.items.filter((i) => i.status === 'queued');
+      const finished = d.queue.items
+        .filter(
           (i) => i.status === 'done' || i.status === 'skipped' || i.status === 'error' || i.status === 'cancelled',
-        );
+        )
+        .sort((a, b) => (b.finishedSeq ?? 0) - (a.finishedSeq ?? 0) || (a.addedSeq ?? 0) - (b.addedSeq ?? 0));
+      if (mode === 'default') {
+        queued.sort((a, b) => (a.addedSeq ?? 0) - (b.addedSeq ?? 0));
+      } else {
         queued.sort((a, b) => {
           if (mode === 'largest_size') return b.inputSizeBytes - a.inputSizeBytes;
           if (mode === 'smallest_size') return a.inputSizeBytes - b.inputSizeBytes;
@@ -554,8 +556,8 @@ export const bridge = {
           if (mode === 'most_savings') return mb.estSavableBytes - ma.estSavableBytes;
           return mb.bloatRatio - ma.bloatRatio;
         });
-        d.queue.items = [...active, ...queued, ...finished];
       }
+      d.queue.items = [...active, ...queued, ...finished];
       emitDemoQueue();
       return;
     }

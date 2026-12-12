@@ -328,6 +328,8 @@ pub struct QueueItem {
     #[serde(default)]
     pub added_seq: u64,
     #[serde(default)]
+    pub finished_seq: u64,
+    #[serde(default)]
     pub mtime_ms: u64,
     pub note: Option<String>,
     pub error: Option<String>,

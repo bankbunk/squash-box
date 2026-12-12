@@ -2,9 +2,18 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-use crate::models::{AppSettings, OutputMode, QueueItem};
+use crate::models::{AppSettings, OutputMode, QueueItem, QueueSortMode};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistedQueue {
+    #[serde(default)]
+    pub sort_mode: QueueSortMode,
+    #[serde(default)]
+    pub items: Vec<QueueItem>,
+}
 
 static TMP_WRITE_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -124,19 +133,37 @@ impl AppPaths {
         atomic_write_json(&self.settings_file(), settings)
     }
 
-    pub fn load_queue(&self) -> Vec<QueueItem> {
+    pub fn load_queue_state(&self) -> (Vec<QueueItem>, QueueSortMode) {
         let path = self.queue_file();
-        match fs::read_to_string(&path) {
-            Ok(raw) => serde_json::from_str::<Vec<QueueItem>>(&raw).unwrap_or_default(),
-            Err(_) => Vec::new(),
+        let Ok(raw) = fs::read_to_string(&path) else {
+            return (Vec::new(), QueueSortMode::Default);
+        };
+        if let Ok(pq) = serde_json::from_str::<PersistedQueue>(&raw) {
+            let mode = if pq.items.is_empty() {
+                QueueSortMode::Default
+            } else {
+                pq.sort_mode
+            };
+            return (pq.items, mode);
         }
+        // Backward compatibility with legacy v1.0–v1.1.2 array-only queue.json
+        let items = serde_json::from_str::<Vec<QueueItem>>(&raw).unwrap_or_default();
+        (items, QueueSortMode::Default)
     }
 
-    pub fn save_queue(&self, items: &[QueueItem]) -> Result<(), String> {
+    pub fn save_queue_state(&self, items: &[QueueItem], sort_mode: QueueSortMode) -> Result<(), String> {
+        let payload = PersistedQueue {
+            sort_mode: if items.is_empty() {
+                QueueSortMode::Default
+            } else {
+                sort_mode
+            },
+            items: items.to_vec(),
+        };
         if items.len() > 200 {
-            atomic_write_json_compact(&self.queue_file(), items)
+            atomic_write_json_compact(&self.queue_file(), &payload)
         } else {
-            atomic_write_json(&self.queue_file(), items)
+            atomic_write_json(&self.queue_file(), &payload)
         }
     }
 }
