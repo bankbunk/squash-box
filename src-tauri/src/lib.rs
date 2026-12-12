@@ -10,7 +10,7 @@ mod win_native;
 
 use std::path::PathBuf;
 
-use tauri::{AppHandle, Manager, State, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
 
 use crate::engine::EngineHandle;
 use crate::models::{
@@ -141,6 +141,14 @@ async fn stop_queue(app: AppHandle, engine: State<'_, EngineHandle>) -> Result<(
 }
 
 #[tauri::command]
+async fn toggle_stop_after_current(
+    app: AppHandle,
+    engine: State<'_, EngineHandle>,
+) -> Result<bool, String> {
+    Ok(engine.toggle_stop_after_current(&app).await)
+}
+
+#[tauri::command]
 async fn update_settings(
     app: AppHandle,
     engine: State<'_, EngineHandle>,
@@ -237,6 +245,14 @@ async fn confirm_power_action(
     engine.confirm_power_action(&app).await
 }
 
+#[tauri::command]
+async fn confirm_close_app(app: AppHandle, engine: State<'_, EngineHandle>) -> Result<(), String> {
+    engine.approve_close();
+    engine.cleanup_on_exit();
+    app.exit(0);
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let paths = AppPaths::resolve();
@@ -249,9 +265,14 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .manage(engine)
         .on_window_event(|window, event| {
-            if let WindowEvent::CloseRequested { .. } = event {
+            if let WindowEvent::CloseRequested { api, .. } = event {
                 let engine = window.state::<EngineHandle>();
-                engine.cleanup_on_exit();
+                if engine.should_confirm_close() {
+                    api.prevent_close();
+                    let _ = window.emit("close-requested", ());
+                } else {
+                    engine.cleanup_on_exit();
+                }
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -271,6 +292,7 @@ pub fn run() {
             toggle_worker_pause,
             skip_worker,
             stop_queue,
+            toggle_stop_after_current,
             update_settings,
             reset_settings,
             get_queue,
@@ -282,6 +304,7 @@ pub fn run() {
             update_ffmpeg,
             cancel_power_action,
             confirm_power_action,
+            confirm_close_app,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Squash Box");

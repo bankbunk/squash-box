@@ -130,6 +130,7 @@ function buildDemoBootstrap(): BootstrapPayload {
         pendingPowerAction: null,
         sortMode: 'default',
         probingRemaining: 0,
+        stopAfterCurrent: false,
       },
     };
   }
@@ -431,6 +432,7 @@ function buildDemoBootstrap(): BootstrapPayload {
       pendingPowerAction: null,
       sortMode: 'default',
       probingRemaining: 0,
+      stopAfterCurrent: false,
     },
   };
 }
@@ -617,6 +619,16 @@ export const bridge = {
     return invoke('stop_queue');
   },
 
+  async toggleStopAfterCurrent(): Promise<boolean> {
+    if (!isTauriRuntime()) {
+      const d = getDemo();
+      d.queue.stopAfterCurrent = !d.queue.stopAfterCurrent;
+      emitDemoQueue();
+      return d.queue.stopAfterCurrent;
+    }
+    return invoke<boolean>('toggle_stop_after_current');
+  },
+
   async updateSettings(settings: AppSettings): Promise<AppSettings> {
     if (!isTauriRuntime()) {
       getDemo().settings = structuredClone(settings);
@@ -702,6 +714,11 @@ export const bridge = {
     return invoke('confirm_power_action');
   },
 
+  async confirmCloseApp(): Promise<void> {
+    if (!isTauriRuntime()) return;
+    return invoke('confirm_close_app');
+  },
+
   async pickVideoFiles(): Promise<string[]> {
     if (!isTauriRuntime()) return [];
     const selected = await dialogOpen({
@@ -749,6 +766,11 @@ export const bridge = {
   async onTaskProgress(cb: (ev: TaskProgressEvent) => void): Promise<UnlistenFn> {
     if (!isTauriRuntime()) return () => {};
     return listen<TaskProgressEvent>('task-progress', (e) => cb(e.payload));
+  },
+
+  async onCloseRequested(cb: () => void): Promise<UnlistenFn> {
+    if (!isTauriRuntime()) return () => {};
+    return listen('close-requested', () => cb());
   },
 
   async onDragDrop(handlers: {

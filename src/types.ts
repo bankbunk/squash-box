@@ -188,11 +188,13 @@ export interface QueueSnapshot {
   pendingPowerAction: AfterFinishAction | null;
   sortMode: QueueSortMode;
   probingRemaining: number;
+  stopAfterCurrent: boolean;
 }
 
 export interface WorkerProgressEvent {
   running: boolean;
   paused: boolean;
+  stopAfterCurrent: boolean;
   workers: ActiveWorkerState[];
   overallPct: number;
   batchEtaSec: number | null;

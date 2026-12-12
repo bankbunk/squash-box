@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -45,6 +46,7 @@ struct EngineInner {
     running: bool,
     global_paused: bool,
     stopping: bool,
+    stop_after_current: bool,
     active_worker_tasks: usize,
     items: Vec<QueueItem>,
     next_seq: u64,
@@ -67,6 +69,8 @@ pub struct EngineHandle {
     bin_lock: Arc<RwLock<()>>,
     job_guard: Arc<JobGuard>,
     wake_workers: Arc<Notify>,
+    running_flag: Arc<AtomicBool>,
+    close_approved: Arc<AtomicBool>,
 }
 
 impl EngineHandle {
@@ -101,6 +105,7 @@ impl EngineHandle {
                 running: false,
                 global_paused: false,
                 stopping: false,
+                stop_after_current: false,
                 active_worker_tasks: 0,
                 items,
                 next_seq,
@@ -120,7 +125,17 @@ impl EngineHandle {
             bin_lock: Arc::new(RwLock::new(())),
             job_guard: Arc::new(JobGuard::new()),
             wake_workers: Arc::new(Notify::new()),
+            running_flag: Arc::new(AtomicBool::new(false)),
+            close_approved: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    pub fn should_confirm_close(&self) -> bool {
+        self.running_flag.load(Ordering::Relaxed) && !self.close_approved.load(Ordering::Relaxed)
+    }
+
+    pub fn approve_close(&self) {
+        self.close_approved.store(true, Ordering::Relaxed);
     }
 
     pub fn paths(&self) -> &AppPaths {
@@ -445,8 +460,10 @@ impl EngineHandle {
             }
             let eff = effective_concurrency(&guard.settings, &guard.system);
             guard.running = true;
+            self.running_flag.store(true, Ordering::Relaxed);
             guard.global_paused = false;
             guard.stopping = false;
+            guard.stop_after_current = false;
             guard.pending_power_action = None;
             guard.session_completed_ok = 0;
             guard.active_worker_tasks = eff;
@@ -462,6 +479,7 @@ impl EngineHandle {
             let inner = self.inner.clone();
             let paths = self.paths.clone();
             let probe_cache = self.probe_cache.clone();
+            let running_flag = self.running_flag.clone();
             let job_guard = self.job_guard.clone();
             let wake = self.wake_workers.clone();
             let app_clone = app.clone();
@@ -474,6 +492,7 @@ impl EngineHandle {
                     inner,
                     paths,
                     probe_cache,
+                    running_flag,
                     job_guard,
                     wake,
                     app_clone,
@@ -599,6 +618,7 @@ impl EngineHandle {
         {
             let mut guard = self.inner.lock().await;
             guard.stopping = true;
+            guard.stop_after_current = false;
             guard.global_paused = false;
             guard.pending_power_action = None;
             for ctrl in guard.controls.values_mut() {
@@ -617,6 +637,21 @@ impl EngineHandle {
         }
         self.wake_workers.notify_waiters();
         self.emit_snapshot(app).await;
+    }
+
+    pub async fn toggle_stop_after_current(&self, app: &AppHandle) -> bool {
+        let next = {
+            let mut guard = self.inner.lock().await;
+            if !guard.running || guard.stopping {
+                guard.stop_after_current = false;
+                false
+            } else {
+                guard.stop_after_current = !guard.stop_after_current;
+                guard.stop_after_current
+            }
+        };
+        self.emit_snapshot(app).await;
+        next
     }
 
     pub async fn cancel_power_action(&self, app: &AppHandle) {
@@ -715,7 +750,7 @@ fn compute_progress_metrics(
                 active_rate_bps += done_bytes / (w.elapsed_sec as f64);
             }
         }
-        if queued_bytes == 0 {
+        if queued_bytes == 0 || guard.stop_after_current {
             Some(active_max_eta)
         } else if active_rate_bps > 1000.0 {
             Some(active_max_eta + ((queued_bytes as f64) / active_rate_bps) as u64)
@@ -738,6 +773,7 @@ fn build_worker_progress(guard: &EngineInner) -> WorkerProgressEvent {
     WorkerProgressEvent {
         running: guard.running,
         paused: guard.global_paused,
+        stop_after_current: guard.stop_after_current,
         workers,
         overall_pct,
         batch_eta_sec,
@@ -792,6 +828,7 @@ fn build_snapshot(guard: &EngineInner) -> QueueSnapshot {
         pending_power_action: guard.pending_power_action.clone(),
         sort_mode: guard.sort_mode,
         probing_remaining: guard.probing_remaining,
+        stop_after_current: guard.stop_after_current,
     }
 }
 
@@ -1172,6 +1209,7 @@ async fn worker_loop(
     inner: Arc<Mutex<EngineInner>>,
     paths: AppPaths,
     probe_cache: Arc<Mutex<ProbeCache>>,
+    running_flag: Arc<AtomicBool>,
     job_guard: Arc<JobGuard>,
     _wake: Arc<Notify>,
     app: AppHandle,
@@ -1188,7 +1226,7 @@ async fn worker_loop(
             } else {
                 None
             };
-            if guard.stopping {
+            if guard.stopping || (completed_any_in_loop && guard.stop_after_current) {
                 guard.workers.remove(&worker_id);
                 guard.controls.remove(&worker_id);
                 (None, save_snapshot)
@@ -1311,9 +1349,11 @@ async fn worker_loop(
         guard.active_worker_tasks = guard.active_worker_tasks.saturating_sub(1);
         if guard.active_worker_tasks == 0 {
             guard.running = false;
+            running_flag.store(false, Ordering::Relaxed);
             guard.global_paused = false;
-            let was_stopped = guard.stopping;
+            let was_stopped = guard.stopping || guard.stop_after_current;
             guard.stopping = false;
+            guard.stop_after_current = false;
             set_sleep_prevention(false);
             let _ = paths.save_queue(&guard.items);
 

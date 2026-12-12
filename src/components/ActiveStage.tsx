@@ -1,5 +1,7 @@
 import { useEffect, useState } from 'react';
 import {
+  Check,
+  CircleStop,
   FileVideo,
   Film,
   FolderPlus,
@@ -25,6 +27,7 @@ interface ActiveStageProps {
   onPauseAll: () => void;
   onResumeAll: () => void;
   onStopAll: () => void;
+  onToggleStopAfterCurrent: () => void;
   onToggleWorkerPause: (workerId: number) => void;
   onSkipWorker: (workerId: number) => void;
   onPlay: (path: string) => void;
@@ -91,6 +94,9 @@ function WorkerCard({
   onTogglePause,
   onSkip,
   onStop,
+  stopAfterCurrent,
+  showStopAfter,
+  onToggleStopAfterCurrent,
 }: {
   worker: ActiveWorkerState;
   multi: boolean;
@@ -100,6 +106,9 @@ function WorkerCard({
   onTogglePause: () => void;
   onSkip: () => void;
   onStop?: () => void;
+  stopAfterCurrent?: boolean;
+  showStopAfter?: boolean;
+  onToggleStopAfterCurrent?: () => void;
 }) {
   const isVerifying = worker.stage === 'verifying';
   const isProbing = worker.stage === 'probing';
@@ -180,12 +189,28 @@ function WorkerCard({
             <SkipForward size={11} />
             {!multi && <span>Skip</span>}
           </button>
+          {onStop && showStopAfter && onToggleStopAfterCurrent && (
+            <button
+              type="button"
+              className={`btn btn-xs ${stopAfterCurrent ? 'btn-warn' : ''}`}
+              aria-pressed={Boolean(stopAfterCurrent)}
+              onClick={onToggleStopAfterCurrent}
+              title={
+                stopAfterCurrent
+                  ? 'Armed: will stop queue right after this video completes (click to cancel)'
+                  : 'Finish this video cleanly, then stop the queue without starting the next file'
+              }
+            >
+              {stopAfterCurrent ? <Check size={11} /> : <CircleStop size={11} />}
+              <span>{stopAfterCurrent ? 'Stopping after' : 'After this'}</span>
+            </button>
+          )}
           {onStop && (
             <button
               type="button"
               className="btn btn-xs btn-danger"
               onClick={onStop}
-              title="Stop queue"
+              title="Abort current encode and stop queue immediately"
             >
               <Square size={10} />
               <span>Stop</span>
@@ -257,6 +282,7 @@ export function ActiveStage({
   onPauseAll,
   onResumeAll,
   onStopAll,
+  onToggleStopAfterCurrent,
   onToggleWorkerPause,
   onSkipWorker,
   onPlay,
@@ -293,6 +319,9 @@ export function ActiveStage({
                 onTogglePause={() => onToggleWorkerPause(w.workerId)}
                 onSkip={() => onSkipWorker(w.workerId)}
                 onStop={!multi ? onStopAll : undefined}
+                stopAfterCurrent={queue.stopAfterCurrent}
+                showStopAfter={!multi && (queue.queuedCount > 0 || queue.stopAfterCurrent)}
+                onToggleStopAfterCurrent={!multi ? onToggleStopAfterCurrent : undefined}
               />
             );
           })}
@@ -309,9 +338,11 @@ export function ActiveStage({
                 <span>
                   {queue.paused
                     ? 'Batch paused'
-                    : queue.batchEtaSec
-                      ? `Total ETA ~${formatEta(queue.batchEtaSec)}`
-                      : ''}
+                    : queue.stopAfterCurrent
+                      ? `Stopping after current${queue.batchEtaSec ? ` · ~${formatEta(queue.batchEtaSec)}` : ''}`
+                      : queue.batchEtaSec
+                        ? `Total ETA ~${formatEta(queue.batchEtaSec)}`
+                        : ''}
                 </span>
               </div>
               <div className="bar-track thin">
@@ -332,6 +363,22 @@ export function ActiveStage({
                   {queue.paused ? <Play size={11} /> : <Pause size={11} />}
                   <span>{queue.paused ? 'Resume All' : 'Pause All'}</span>
                 </button>
+                {(queue.queuedCount > 0 || queue.stopAfterCurrent) && (
+                  <button
+                    type="button"
+                    className={`btn btn-xs ${queue.stopAfterCurrent ? 'btn-warn' : ''}`}
+                    aria-pressed={queue.stopAfterCurrent}
+                    onClick={onToggleStopAfterCurrent}
+                    title={
+                      queue.stopAfterCurrent
+                        ? 'Armed: will stop queue once active encodes finish (click to cancel)'
+                        : 'Finish active encodes cleanly, then stop the queue'
+                    }
+                  >
+                    {queue.stopAfterCurrent ? <Check size={11} /> : <CircleStop size={11} />}
+                    <span>{queue.stopAfterCurrent ? 'Stopping after' : 'After current'}</span>
+                  </button>
+                )}
                 <button type="button" className="btn btn-xs btn-danger" onClick={onStopAll}>
                   <Square size={10} />
                   <span>Stop All</span>

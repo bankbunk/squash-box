@@ -375,6 +375,7 @@ pub struct QueueSnapshot {
     pub pending_power_action: Option<AfterFinishAction>,
     pub sort_mode: QueueSortMode,
     pub probing_remaining: usize,
+    pub stop_after_current: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -382,6 +383,7 @@ pub struct QueueSnapshot {
 pub struct WorkerProgressEvent {
     pub running: bool,
     pub paused: bool,
+    pub stop_after_current: bool,
     pub workers: Vec<ActiveWorkerState>,
     pub overall_pct: f64,
     pub batch_eta_sec: Option<u64>,

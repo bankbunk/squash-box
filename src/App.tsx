@@ -78,6 +78,7 @@ function PowerCountdownDialog({
     <dialog
       ref={ref}
       className="power-dialog"
+      style={{ width: 'min(480px, calc(100vw - 32px))' }}
       aria-labelledby={titleId}
       {...({ closedby: 'closerequest' } as Record<string, string>)}
     >
@@ -107,6 +108,79 @@ function PowerCountdownDialog({
   );
 }
 
+function CloseConfirmDialog({
+  open,
+  queue,
+  onKeepEncoding,
+  onStopAfterCurrent,
+  onQuitAbort,
+}: {
+  open: boolean;
+  queue: QueueSnapshot;
+  onKeepEncoding: () => void;
+  onStopAfterCurrent: () => void;
+  onQuitAbort: () => void;
+}) {
+  const ref = useRef<HTMLDialogElement>(null);
+  const titleId = useId();
+  useModalDialog(ref, open, onKeepEncoding, true);
+
+  const primaryWorker = queue.workers[0];
+  const canStopAfter = queue.queuedCount > 0 && !queue.stopAfterCurrent;
+
+  return (
+    <dialog
+      ref={ref}
+      className="power-dialog"
+      style={{ width: 'min(480px, calc(100vw - 32px))' }}
+      aria-labelledby={titleId}
+      {...({ closedby: 'any' } as Record<string, string>)}
+    >
+      <div className="dlg-head">
+        <h1 id={titleId} className="dlg-title">
+          Encoding in Progress
+        </h1>
+      </div>
+      <div className="dlg-body">
+        <p style={{ margin: 0, color: '#eef1f6', lineHeight: 1.5 }}>
+          {primaryWorker ? (
+            <>
+              <strong>{primaryWorker.fileName}</strong> is currently at{' '}
+              <span className="mono" style={{ color: '#38bdf8' }}>
+                {primaryWorker.progressPct.toFixed(1)}%
+              </span>
+              {queue.workers.length > 1 ? ` (+${queue.workers.length - 1} other active worker)` : ''}.
+            </>
+          ) : (
+            'Compression is currently active.'
+          )}{' '}
+          Closing now will abort active encodes and discard unfinished temporary files.
+        </p>
+      </div>
+      <div className="dlg-foot">
+        <button type="button" className="btn btn-sm btn-danger" onClick={onQuitAbort}>
+          Quit &amp; Abort
+        </button>
+        <div className="row">
+          {canStopAfter && (
+            <button type="button" className="btn btn-sm btn-warn" onClick={onStopAfterCurrent}>
+              Stop After Current
+            </button>
+          )}
+          <button
+            type="button"
+            className="btn btn-sm btn-primary"
+            onClick={onKeepEncoding}
+            data-autofocus
+          >
+            Keep Encoding
+          </button>
+        </div>
+      </div>
+    </dialog>
+  );
+}
+
 export function App() {
   const [system, setSystem] = useState<SystemProfile | null>(null);
   const [settings, setSettings] = useState<AppSettings | null>(null);
@@ -114,6 +188,7 @@ export function App() {
   const [dragging, setDragging] = useState(false);
   const [customizeOpen, setCustomizeOpen] = useState(false);
   const [customizeStartSave, setCustomizeStartSave] = useState(false);
+  const [closeConfirmOpen, setCloseConfirmOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('output');
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
@@ -222,6 +297,7 @@ export function App() {
                 ...prev,
                 running: ev.running,
                 paused: ev.paused,
+                stopAfterCurrent: ev.stopAfterCurrent,
                 workers: mergeMonotonicWorkers(prev, ev.workers),
                 overallPct: ev.overallPct,
                 batchEtaSec: ev.batchEtaSec,
@@ -235,6 +311,12 @@ export function App() {
       .onTaskProgress((ev) => {
         if (!mounted) return;
         setTaskProgress(ev.pct >= 100 ? null : ev);
+      })
+      .then((u) => unlisteners.push(u));
+
+    bridge
+      .onCloseRequested(() => {
+        if (mounted) setCloseConfirmOpen(true);
       })
       .then((u) => unlisteners.push(u));
 
@@ -604,6 +686,9 @@ export function App() {
           onPauseAll={() => bridge.pauseAll()}
           onResumeAll={() => bridge.resumeAll()}
           onStopAll={() => bridge.stopQueue()}
+          onToggleStopAfterCurrent={() =>
+            bridge.toggleStopAfterCurrent().catch((e) => pushToast(String(e), 'err'))
+          }
           onToggleWorkerPause={(wid) => bridge.toggleWorkerPause(wid)}
           onSkipWorker={(wid) => bridge.skipWorker(wid)}
           onPlay={handlePlayFile}
@@ -678,6 +763,20 @@ export function App() {
         action={powerAction}
         onCancel={() => bridge.cancelPowerAction()}
         onProceed={() => bridge.confirmPowerAction().catch((e) => pushToast(String(e), 'err'))}
+      />
+
+      <CloseConfirmDialog
+        open={closeConfirmOpen && queue.running}
+        queue={queue}
+        onKeepEncoding={() => setCloseConfirmOpen(false)}
+        onStopAfterCurrent={() => {
+          setCloseConfirmOpen(false);
+          bridge.toggleStopAfterCurrent().catch((e) => pushToast(String(e), 'err'));
+        }}
+        onQuitAbort={() => {
+          setCloseConfirmOpen(false);
+          bridge.confirmCloseApp().catch((e) => pushToast(String(e), 'err'));
+        }}
       />
 
       <div
