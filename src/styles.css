@@ -82,6 +82,8 @@ input,select,textarea{user-select:text}
 .worker-card.verifying{border-top-color:var(--accent)}
 .worker-head{display:flex;align-items:center;justify-content:space-between;gap:10px;min-width:0}
 .worker-title-wrap{display:flex;flex-direction:column;gap:2px;min-width:0;flex:1}
+@media (prefers-reduced-motion: no-preference){.worker-swap{animation:worker-swap-in 130ms cubic-bezier(0.2,0,0,1)}}
+@keyframes worker-swap-in{from{opacity:0.4}to{opacity:1}}
 .worker-name{font-size:13.5px;font-weight:600;color:var(--text-1);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .worker-route{font-family:var(--font-mono);font-size:11px;color:var(--text-3);display:flex;align-items:center;gap:6px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .worker-controls{display:flex;align-items:center;gap:5px;flex-shrink:0}

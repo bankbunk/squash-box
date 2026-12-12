@@ -1178,12 +1178,20 @@ async fn worker_loop(
     ffmpeg_bin: PathBuf,
     ffprobe_bin: PathBuf,
 ) {
+    let mut completed_any_in_loop = false;
     loop {
-        // Claim next queued item
-        let claimed = {
+        // Atomically hand off from previous item directly to next queued item (zero empty-worker UI flash)
+        let (claimed, items_to_save) = {
             let mut guard = inner.lock().await;
-            if guard.stopping {
+            let save_snapshot = if completed_any_in_loop {
+                Some(guard.items.clone())
+            } else {
                 None
+            };
+            if guard.stopping {
+                guard.workers.remove(&worker_id);
+                guard.controls.remove(&worker_id);
+                (None, save_snapshot)
             } else if let Some(it) = guard.items.iter_mut().find(|i| i.status == ItemStatus::Queued)
             {
                 it.status = ItemStatus::Probing;
@@ -1240,11 +1248,20 @@ async fn worker_loop(
                         temp_path: None,
                     },
                 );
-                Some((snap_item, settings, system, eff_conc))
+                (Some((snap_item, settings, system, eff_conc)), save_snapshot)
             } else {
-                None
+                guard.workers.remove(&worker_id);
+                guard.controls.remove(&worker_id);
+                (None, save_snapshot)
             }
         };
+
+        if let Some(items_snap) = items_to_save {
+            let paths_save = paths.clone();
+            tokio::task::spawn_blocking(move || {
+                let _ = paths_save.save_queue(&items_snap);
+            });
+        }
 
         let Some((item, settings, system, eff_conc)) = claimed else {
             break;
@@ -1285,13 +1302,7 @@ async fn worker_loop(
         )
         .await;
 
-        {
-            let mut guard = inner.lock().await;
-            guard.workers.remove(&worker_id);
-            guard.controls.remove(&worker_id);
-            let _ = paths.save_queue(&guard.items);
-        }
-        emit_current(&inner, &app).await;
+        completed_any_in_loop = true;
     }
 
     // Worker exiting — check if last active worker

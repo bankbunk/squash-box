@@ -50,6 +50,7 @@ function WorkerThumbnail({
       setSrc(cached);
       return;
     }
+    setSrc(undefined);
     let alive = true;
     const cancel = requestThumb(key, itemId, (url) => {
       if (alive) setSrc(url);
@@ -144,7 +145,7 @@ function WorkerCard({
             onPlay={onPlay}
           />
         )}
-        <div className="worker-title-wrap">
+        <div key={worker.itemId} className="worker-title-wrap worker-swap">
           <div className="row" style={{ gap: 7, minWidth: 0 }}>
             <span className={dotCls} />
             <span className="worker-name" title={worker.fileName}>
@@ -195,7 +196,7 @@ function WorkerCard({
 
       <div className="progress-row">
         <div className="bar-track" role="progressbar" aria-valuenow={Math.round(worker.progressPct)} aria-valuemin={0} aria-valuemax={100}>
-          <div className={fillCls} style={{ width: `${Math.min(100, Math.max(0, worker.progressPct))}%` }} />
+          <div key={worker.itemId} className={fillCls} style={{ width: `${Math.min(100, Math.max(0, worker.progressPct))}%` }} />
         </div>
         <span className="pct-big tabular">{worker.progressPct.toFixed(1)}%</span>
       </div>
@@ -283,7 +284,7 @@ export function ActiveStage({
             const match = queue.items.find((i) => i.id === w.itemId);
             return (
               <WorkerCard
-                key={`${w.workerId}-${w.itemId}`}
+                key={w.workerId}
                 worker={w}
                 multi={multi}
                 showThumb={settings.listView.showActiveThumb}
