@@ -13,6 +13,7 @@ import {
   type FfmpegUpdateResult,
   type QueueSnapshot,
   type QueueSortMode,
+  type RescanReport,
   type SystemProfile,
   type TaskProgressEvent,
   type UpdateInfo,
@@ -632,9 +633,31 @@ export const bridge = {
     return invoke('delete_queue', { id });
   },
 
-  async rescanQueueFolders(): Promise<number> {
-    if (!isTauriRuntime()) return 0;
-    return invoke<number>('rescan_queue_folders');
+  async clearCompletedQueues(): Promise<number> {
+    if (!isTauriRuntime()) {
+      const d = getDemo();
+      const before = d.queue.savedQueues.length;
+      const removedIds = new Set(
+        d.queue.savedQueues
+          .filter((q) => q.queuedCount === 0 && q.errorCount === 0 && q.totalCount > 0)
+          .map((q) => q.id),
+      );
+      d.queue.savedQueues = d.queue.savedQueues.filter((q) => !removedIds.has(q.id));
+      if (d.queue.activeQueueId && removedIds.has(d.queue.activeQueueId)) {
+        d.queue.activeQueueId = null;
+        d.queue.activeQueueName = '';
+        d.queue.items = [];
+        d.queue.totalCount = 0;
+      }
+      emitDemoQueue();
+      return before - d.queue.savedQueues.length;
+    }
+    return invoke<number>('clear_completed_queues');
+  },
+
+  async rescanQueueFolders(): Promise<RescanReport> {
+    if (!isTauriRuntime()) return { added: 0, relinked: 0, removed: 0 };
+    return invoke<RescanReport>('rescan_queue_folders');
   },
 
   async sortQueue(mode: QueueSortMode): Promise<void> {

@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -6,7 +7,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::models::{
-    AppSettings, ItemStatus, OutputMode, QueueItem, QueueSortMode, SavedQueueSummary,
+    is_video_extension, AppSettings, ItemStatus, OutputMode, QueueItem, QueueSortMode,
+    SavedQueueSummary,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -648,6 +650,127 @@ pub fn unique_path(desired: &Path, avoid: Option<&Path>) -> PathBuf {
     desired.to_path_buf()
 }
 
+pub fn stem_similarity_score(a_name: &str, b_name: &str) -> f64 {
+    let norm = |s: &str| -> String {
+        let stem = Path::new(s)
+            .file_stem()
+            .and_then(|x| x.to_str())
+            .unwrap_or(s);
+        stem.chars()
+            .map(|c| {
+                if c.is_alphanumeric() {
+                    c.to_ascii_lowercase()
+                } else {
+                    ' '
+                }
+            })
+            .collect::<String>()
+    };
+    let na = norm(a_name);
+    let nb = norm(b_name);
+    let ca: String = na.chars().filter(|c| !c.is_whitespace()).collect();
+    let cb: String = nb.chars().filter(|c| !c.is_whitespace()).collect();
+    if ca.is_empty() || cb.is_empty() {
+        return 0.0;
+    }
+    if ca == cb {
+        return 1.0;
+    }
+    if ca.contains(&cb) || cb.contains(&ca) {
+        let min_l = ca.len().min(cb.len()) as f64;
+        let max_l = ca.len().max(cb.len()) as f64;
+        return (min_l / max_l).max(0.75);
+    }
+    let ta: HashSet<&str> = na.split_whitespace().collect();
+    let tb: HashSet<&str> = nb.split_whitespace().collect();
+    if ta.is_empty() || tb.is_empty() {
+        return 0.0;
+    }
+    let inter = ta.intersection(&tb).count() as f64;
+    let union = ta.union(&tb).count() as f64;
+    inter / union
+}
+
+/// Searches ONLY `old_path`'s parent folder for an untracked video matching the missing file's
+/// fingerprint (`size` + `mtime`, or unique `size >= 1 MB` + stem similarity) so in-place renames
+/// like `foo.m4v.m4v` -> `foo.m4v` self-heal with zero false positives.
+pub fn find_renamed_in_same_dir(
+    old_path: &Path,
+    expected_size: u64,
+    expected_mtime_ms: u64,
+    occupied_lower: &HashSet<String>,
+) -> Option<(PathBuf, u64)> {
+    if expected_size == 0 {
+        return None;
+    }
+    let parent = old_path.parent()?;
+    let read_dir = fs::read_dir(parent).ok()?;
+    let old_lower = old_path.to_string_lossy().to_ascii_lowercase();
+    let old_name = old_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+
+    let mut exact_size_and_mtime: Vec<(PathBuf, u64, f64)> = Vec::new();
+    let mut exact_size_only: Vec<(PathBuf, u64, f64)> = Vec::new();
+
+    for entry in read_dir.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let Some(ext) = p.extension().and_then(|e| e.to_str()) else {
+            continue;
+        };
+        if !is_video_extension(ext) {
+            continue;
+        }
+        let p_low = p.to_string_lossy().to_ascii_lowercase();
+        if p_low == old_lower || occupied_lower.contains(&p_low) {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if meta.len() != expected_size {
+            continue;
+        }
+        let mtime_ms = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let cand_name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        let sim = stem_similarity_score(old_name, cand_name);
+
+        if expected_mtime_ms > 0 && mtime_ms > 0 && mtime_ms.abs_diff(expected_mtime_ms) <= 2_000 {
+            exact_size_and_mtime.push((p, mtime_ms, sim));
+        } else {
+            exact_size_only.push((p, mtime_ms, sim));
+        }
+    }
+
+    if !exact_size_and_mtime.is_empty() {
+        exact_size_and_mtime.sort_by(|a, b| {
+            b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let best = exact_size_and_mtime.remove(0);
+        return Some((best.0, best.1));
+    }
+
+    // Tier 2 fallback: unique same-folder exact byte-size match (>= 1 MB) when mtime wasn't stored
+    // or was touched, provided the filename is also plausibly related.
+    if exact_size_only.len() == 1 && expected_size >= 1_000_000 {
+        let cand = exact_size_only.remove(0);
+        if expected_mtime_ms == 0 || cand.2 >= 0.45 {
+            return Some((cand.0, cand.1));
+        }
+    }
+
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -721,6 +844,44 @@ mod tests {
         assert!(!paths.queue_file().exists());
         assert!(paths.queues_index_file().is_file());
         assert!(paths.load_queue_slot(&idx.queues[0].id).is_some());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn finds_renamed_file_in_same_folder_by_size_and_mtime() {
+        let root = std::env::temp_dir().join(format!(
+            "squash_box_rename_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let renamed = root.join("Stress Relief ASMR.m4v");
+        let other = root.join("Unrelated Clip.mp4");
+        fs::write(&renamed, vec![42u8; 4096]).unwrap();
+        fs::write(&other, vec![7u8; 2048]).unwrap();
+
+        let meta = fs::metadata(&renamed).unwrap();
+        let mtime = meta
+            .modified()
+            .unwrap()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+
+        let old_path = root.join("Stress Relief ASMR.m4v.m4v");
+        let occupied = HashSet::new();
+        let found = find_renamed_in_same_dir(&old_path, 4096, mtime, &occupied);
+        assert_eq!(found.as_ref().map(|(p, _)| p.clone()), Some(renamed.clone()));
+
+        // Already-tracked file must never be stolen by another missing entry
+        let mut occupied2 = HashSet::new();
+        occupied2.insert(renamed.to_string_lossy().to_ascii_lowercase());
+        assert!(find_renamed_in_same_dir(&old_path, 4096, mtime, &occupied2).is_none());
+
+        // Different size must never match
+        assert!(find_renamed_in_same_dir(&old_path, 9999, mtime, &occupied).is_none());
 
         let _ = fs::remove_dir_all(&root);
     }

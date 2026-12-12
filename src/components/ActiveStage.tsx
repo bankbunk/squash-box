@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import {
   Check,
+  ChevronRight,
   CircleStop,
   FileVideo,
   Film,
@@ -21,6 +22,7 @@ import {
   type ActiveWorkerState,
   type AppSettings,
   type QueueSnapshot,
+  type SavedQueueSummary,
 } from '../types';
 
 interface ActiveStageProps {
@@ -40,6 +42,7 @@ interface ActiveStageProps {
   onPlay: (path: string) => void;
   onSwitchQueue: (id: string) => void;
   onDeleteQueue: (id: string) => void;
+  onClearCompletedQueues: () => void;
 }
 
 function WorkerThumbnail({
@@ -297,7 +300,9 @@ export function ActiveStage({
   onPlay,
   onSwitchQueue,
   onDeleteQueue,
+  onClearCompletedQueues,
 }: ActiveStageProps) {
+  const [completedOpen, setCompletedOpen] = useState(false);
   const pipeline = describePipeline(
     settings.config.videoCodec,
     settings.config.crf,
@@ -432,54 +437,102 @@ export function ActiveStage({
 
     if (queue.savedQueues.length === 0) return hero;
 
+    const isCompleted = (sq: SavedQueueSummary) =>
+      sq.queuedCount === 0 && sq.errorCount === 0 && sq.totalCount > 0;
+    const activeQueues = queue.savedQueues.filter((q) => !isCompleted(q));
+    const completedQueues = queue.savedQueues.filter(isCompleted);
+    const completedSavedTotal = completedQueues.reduce(
+      (acc, q) => acc + Math.max(0, q.totalSavedBytes),
+      0,
+    );
+
+    const renderQueueRow = (sq: SavedQueueSummary) => {
+      const sortMeta = SORT_OPTIONS.find((s) => s.id === sq.sortMode);
+      const metaParts: string[] = [];
+      if (sq.queuedCount > 0) metaParts.push(`${sq.queuedCount.toLocaleString()} left`);
+      if (sq.doneCount > 0) metaParts.push(`${sq.doneCount.toLocaleString()} done`);
+      if (sq.errorCount > 0) metaParts.push(`${sq.errorCount} failed`);
+      if (sq.queuedCount === 0 && sq.errorCount === 0 && sq.doneCount > 0) metaParts.push('Complete');
+      if (sq.totalSavedBytes > 0) metaParts.push(`−${formatBytes(sq.totalSavedBytes)}`);
+      else if (sq.totalInputBytes > 0) metaParts.push(formatBytes(sq.totalInputBytes));
+      return (
+        <div key={sq.id} className="saved-queue-row">
+          <button
+            type="button"
+            className="saved-queue-main"
+            onClick={() => onSwitchQueue(sq.id)}
+            title={`Open "${sq.name}" (does not auto-start compression)`}
+          >
+            <ListVideo size={14} className="saved-queue-ico" />
+            <span className="saved-queue-info">
+              <span className="saved-queue-name">{sq.name}</span>
+              <span className="saved-queue-meta mono">{metaParts.join(' · ')}</span>
+            </span>
+            {sq.sortMode !== 'default' && sortMeta && (
+              <span className="badge">{sortMeta.shortLabel}</span>
+            )}
+            <span className="saved-queue-open">Open</span>
+          </button>
+          <button
+            type="button"
+            className="btn btn-xs btn-ghost saved-queue-del"
+            onClick={() => onDeleteQueue(sq.id)}
+            title="Remove saved queue list (video files on disk stay untouched)"
+            aria-label={`Remove queue ${sq.name}`}
+          >
+            <Trash2 size={12} />
+          </button>
+        </div>
+      );
+    };
+
     return (
       <div className="empty-workspace">
         {hero}
         <section className="saved-queues-panel" aria-label="Saved queues">
-          <div className="saved-queues-head">
-            <span className="queue-title">Saved Queues ({queue.savedQueues.length})</span>
-            <span className="saved-queues-hint">Click any queue to open · never auto-starts</span>
-          </div>
-          <div className="saved-queues-list scroller">
-            {queue.savedQueues.map((sq) => {
-              const sortMeta = SORT_OPTIONS.find((s) => s.id === sq.sortMode);
-              const metaParts: string[] = [];
-              if (sq.queuedCount > 0) metaParts.push(`${sq.queuedCount.toLocaleString()} left`);
-              if (sq.doneCount > 0) metaParts.push(`${sq.doneCount.toLocaleString()} done`);
-              if (sq.queuedCount === 0 && sq.doneCount > 0) metaParts.push('Complete');
-              if (sq.totalSavedBytes > 0) metaParts.push(`−${formatBytes(sq.totalSavedBytes)}`);
-              else if (sq.totalInputBytes > 0) metaParts.push(formatBytes(sq.totalInputBytes));
-              return (
-                <div key={sq.id} className="saved-queue-row">
-                  <button
-                    type="button"
-                    className="saved-queue-main"
-                    onClick={() => onSwitchQueue(sq.id)}
-                    title={`Open "${sq.name}" (does not auto-start compression)`}
-                  >
-                    <ListVideo size={14} className="saved-queue-ico" />
-                    <span className="saved-queue-info">
-                      <span className="saved-queue-name">{sq.name}</span>
-                      <span className="saved-queue-meta mono">{metaParts.join(' · ')}</span>
-                    </span>
-                    {sq.sortMode !== 'default' && sortMeta && (
-                      <span className="badge">{sortMeta.shortLabel}</span>
-                    )}
-                    <span className="saved-queue-open">Open</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-xs btn-ghost saved-queue-del"
-                    onClick={() => onDeleteQueue(sq.id)}
-                    title="Remove saved queue list (video files on disk stay untouched)"
-                    aria-label={`Remove queue ${sq.name}`}
-                  >
-                    <Trash2 size={12} />
-                  </button>
+          {activeQueues.length > 0 && (
+            <>
+              <div className="saved-queues-head">
+                <span className="queue-title">Saved Queues ({activeQueues.length})</span>
+                <span className="saved-queues-hint">Click any queue to open · never auto-starts</span>
+              </div>
+              <div className="saved-queues-list scroller">
+                {activeQueues.map(renderQueueRow)}
+              </div>
+            </>
+          )}
+
+          {completedQueues.length > 0 && (
+            <div className={`completed-drawer ${activeQueues.length > 0 ? 'has-above' : ''}`}>
+              <div className="completed-drawer-head">
+                <button
+                  type="button"
+                  className="pop-disclosure-btn"
+                  aria-expanded={completedOpen}
+                  onClick={() => setCompletedOpen((v) => !v)}
+                >
+                  <ChevronRight size={12} className={`disclosure-caret ${completedOpen ? 'rot' : ''}`} />
+                  <span>
+                    Completed Queues ({completedQueues.length})
+                    {completedSavedTotal > 0 ? ` · Saved ${formatBytes(completedSavedTotal)}` : ''}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  className="pop-clear-link"
+                  onClick={onClearCompletedQueues}
+                  title="Remove all completed queue lists (keeps video files on disk untouched)"
+                >
+                  Clear
+                </button>
+              </div>
+              {completedOpen && (
+                <div className="saved-queues-list scroller completed-sub-list">
+                  {completedQueues.map(renderQueueRow)}
                 </div>
-              );
-            })}
-          </div>
+              )}
+            </div>
+          )}
         </section>
       </div>
     );

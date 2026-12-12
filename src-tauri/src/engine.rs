@@ -23,12 +23,13 @@ use crate::ffmpeg::{
 };
 use crate::models::{
     is_video_extension, ActiveWorkerState, AfterFinishAction, AppSettings, DeleteMode,
-    EncoderConfig, ItemStatus, MediaProbe, QueueItem, QueueSnapshot, QueueSortMode,
+    EncoderConfig, ItemStatus, MediaProbe, QueueItem, QueueSnapshot, QueueSortMode, RescanReport,
     SavedQueueSummary, StartupBehavior, SystemProfile, WorkerProgressEvent,
 };
 use crate::paths::{
-    clamp_queue_name, infer_queue_name_from_inputs, now_unix_ms, resolve_output_paths,
-    summarize_queue, AppPaths, PersistedQueue, QueuesIndex,
+    clamp_queue_name, find_renamed_in_same_dir, infer_queue_name_from_inputs, now_unix_ms,
+    resolve_output_paths, stem_similarity_score, summarize_queue, AppPaths, PersistedQueue,
+    QueuesIndex,
 };
 use crate::thumbs::ThumbManager;
 use crate::win_native::{
@@ -174,6 +175,42 @@ fn normalize_loaded_items(
         }
     }
     if items.len() <= 200 {
+        let mut occupied: std::collections::HashSet<String> = items
+            .iter()
+            .filter_map(|it| {
+                let p = Path::new(&it.input_path);
+                if p.exists() {
+                    Some(it.input_path.to_ascii_lowercase())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for it in items.iter() {
+            if let Some(ref op) = it.output_path {
+                occupied.insert(op.to_ascii_lowercase());
+            }
+        }
+        for it in items.iter_mut() {
+            if it.status != ItemStatus::Queued {
+                continue;
+            }
+            let p = Path::new(&it.input_path);
+            if p.exists() {
+                continue;
+            }
+            if let Some((new_path, new_mtime)) =
+                find_renamed_in_same_dir(p, it.input_size_bytes, it.mtime_ms, &occupied)
+            {
+                let new_str = new_path.to_string_lossy().to_string();
+                occupied.insert(new_str.to_ascii_lowercase());
+                if let Some(name) = new_path.file_name().and_then(|n| n.to_str()) {
+                    it.file_name = name.to_string();
+                }
+                it.input_path = new_str;
+                it.mtime_ms = new_mtime;
+            }
+        }
         items.retain(|it| Path::new(&it.input_path).exists() || it.status == ItemStatus::Done);
     }
     let mut next_seq = items.iter().map(|i| i.added_seq).max().unwrap_or(0) + 1;
@@ -799,22 +836,328 @@ impl EngineHandle {
         Ok(())
     }
 
-    pub async fn rescan_queue_folders(&self, app: &AppHandle) -> Result<usize, String> {
-        let (folders, before_count) = {
+    pub async fn clear_completed_queues(&self, app: &AppHandle) -> Result<usize, String> {
+        let (removed_ids, index) = {
+            let mut guard = self.inner.lock().await;
+            let mut to_remove: Vec<String> = Vec::new();
+            for q in &guard.saved_queues {
+                let is_active = guard.active_queue_id.as_deref() == Some(q.id.as_str());
+                let is_completed = q.queued_count == 0 && q.error_count == 0 && q.total_count > 0;
+                if is_completed && !(guard.running && is_active) {
+                    to_remove.push(q.id.clone());
+                }
+            }
+            if to_remove.is_empty() {
+                return Ok(0);
+            }
+            guard
+                .saved_queues
+                .retain(|q| !to_remove.iter().any(|r| r == &q.id));
+            let active_was_removed = guard
+                .active_queue_id
+                .as_ref()
+                .map(|aid| to_remove.iter().any(|r| r == aid))
+                .unwrap_or(false);
+            if active_was_removed {
+                guard.active_queue_id = None;
+                guard.active_queue_name.clear();
+                guard.active_source_folders.clear();
+                guard.items.clear();
+                guard.sort_mode = QueueSortMode::Default;
+                guard.next_seq = 1;
+                guard.next_finished_seq = 1;
+                guard.probe_generation = guard.probe_generation.wrapping_add(1);
+                guard.probing_remaining = 0;
+            }
+            let idx = QueuesIndex {
+                last_active_queue_id: guard.active_queue_id.clone(),
+                queues: guard.saved_queues.clone(),
+            };
+            (to_remove, idx)
+        };
+
+        let removed_count = removed_ids.len();
+        let paths_save = self.paths.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            for id in removed_ids {
+                paths_save.delete_queue_slot(&id);
+            }
+            let _ = paths_save.save_queues_index(&index);
+        })
+        .await;
+
+        self.emit_snapshot(app).await;
+        Ok(removed_count)
+    }
+
+    pub async fn rescan_queue_folders(&self, app: &AppHandle) -> Result<RescanReport, String> {
+        let folders = {
             let guard = self.inner.lock().await;
-            let existing_dirs: Vec<String> = guard
+            guard
                 .active_source_folders
                 .iter()
                 .filter(|d| Path::new(d).is_dir())
                 .cloned()
-                .collect();
-            (existing_dirs, guard.items.len())
+                .collect::<Vec<String>>()
         };
         if folders.is_empty() {
             return Err("No source folders are linked to this queue.".into());
         }
-        let after_count = self.add_paths(app, folders).await?;
-        Ok(after_count.saturating_sub(before_count))
+
+        let collected = tokio::task::spawn_blocking(move || collect_video_files(folders))
+            .await
+            .map_err(|e| format!("Scan task failed: {e}"))?;
+
+        let cached_lookup: Vec<(PathBuf, String, u64, u64, Option<MediaProbe>)> = {
+            let cache = self.probe_cache.lock().await;
+            collected
+                .into_iter()
+                .map(|(path, rel_dir, size, mtime)| {
+                    let path_str = path.to_string_lossy();
+                    let hit = cache.get(&path_str, size, mtime);
+                    (path, rel_dir, size, mtime, hit)
+                })
+                .collect()
+        };
+
+        let disk_paths_lower: std::collections::HashSet<String> = cached_lookup
+            .iter()
+            .map(|(p, _, _, _, _)| p.to_string_lossy().to_ascii_lowercase())
+            .collect();
+
+        let mut to_probe: Vec<(String, PathBuf, u64, u64)> = Vec::new();
+        let (report, probe_gen, save_pkt_opt) = {
+            let mut guard = self.inner.lock().await;
+            let mut occupied: std::collections::HashSet<String> =
+                std::collections::HashSet::with_capacity(guard.items.len() * 2);
+
+            for it in &guard.items {
+                let low = it.input_path.to_ascii_lowercase();
+                if disk_paths_lower.contains(&low)
+                    || it.status == ItemStatus::Done
+                    || Path::new(&it.input_path).is_file()
+                {
+                    occupied.insert(low);
+                }
+                if let Some(ref op) = it.output_path {
+                    occupied.insert(op.to_ascii_lowercase());
+                }
+            }
+
+            let mut claimed_disk = vec![false; cached_lookup.len()];
+            for (idx, (p, _, _, _, _)) in cached_lookup.iter().enumerate() {
+                if occupied.contains(&p.to_string_lossy().to_ascii_lowercase()) {
+                    claimed_disk[idx] = true;
+                }
+            }
+
+            let mut relinked = 0usize;
+            let mut dead_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+            // 1. Auto-relink missing queued (or missing-file error) items against renamed/moved files on disk
+            for it in &mut guard.items {
+                let is_missing_error = it.status == ItemStatus::Error
+                    && it
+                        .error
+                        .as_deref()
+                        .map(|e| e.contains("no longer exists") || e.contains("missing on disk"))
+                        .unwrap_or(false);
+                if it.status != ItemStatus::Queued && !is_missing_error {
+                    continue;
+                }
+                let low = it.input_path.to_ascii_lowercase();
+                if disk_paths_lower.contains(&low) || Path::new(&it.input_path).is_file() {
+                    continue;
+                }
+
+                let old_path = Path::new(&it.input_path);
+                let old_parent_low = old_path
+                    .parent()
+                    .map(|p| p.to_string_lossy().to_ascii_lowercase())
+                    .unwrap_or_default();
+
+                // Tier 1: Exact (size, mtime) match anywhere in scanned source folders (renames + subfolder moves)
+                let mut best_tier1: Option<(usize, bool, f64)> = None;
+                // Tier 2: Same-folder unique exact size (>= 1 MB) match
+                let mut tier2_cands: Vec<(usize, f64)> = Vec::new();
+
+                for (idx, (cand_path, _, cand_size, cand_mtime, _)) in
+                    cached_lookup.iter().enumerate()
+                {
+                    if claimed_disk[idx] || *cand_size != it.input_size_bytes || *cand_size == 0 {
+                        continue;
+                    }
+                    let same_parent = cand_path
+                        .parent()
+                        .map(|p| p.to_string_lossy().to_ascii_lowercase() == old_parent_low)
+                        .unwrap_or(false);
+                    let cand_name = cand_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("");
+                    let sim = stem_similarity_score(&it.file_name, cand_name);
+
+                    if it.mtime_ms > 0
+                        && *cand_mtime > 0
+                        && cand_mtime.abs_diff(it.mtime_ms) <= 2_000
+                    {
+                        let better = match best_tier1 {
+                            None => true,
+                            Some((_, prev_same, prev_sim)) => {
+                                (same_parent && !prev_same)
+                                    || (same_parent == prev_same && sim > prev_sim)
+                            }
+                        };
+                        if better {
+                            best_tier1 = Some((idx, same_parent, sim));
+                        }
+                    } else if same_parent && *cand_size >= 1_000_000 {
+                        tier2_cands.push((idx, sim));
+                    }
+                }
+
+                let matched_idx = best_tier1.map(|(i, _, _)| i).or_else(|| {
+                    if tier2_cands.len() == 1 && (it.mtime_ms == 0 || tier2_cands[0].1 >= 0.45) {
+                        Some(tier2_cands[0].0)
+                    } else {
+                        None
+                    }
+                });
+
+                if let Some(idx) = matched_idx {
+                    claimed_disk[idx] = true;
+                    let (ref new_path, ref new_rel, _, new_mtime, _) = cached_lookup[idx];
+                    let new_str = new_path.to_string_lossy().to_string();
+                    occupied.insert(new_str.to_ascii_lowercase());
+                    it.input_path = new_str;
+                    it.file_name = new_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(&it.file_name)
+                        .to_string();
+                    it.relative_dir = new_rel.clone();
+                    it.mtime_ms = new_mtime;
+                    if is_missing_error {
+                        it.status = ItemStatus::Queued;
+                        it.finished_seq = 0;
+                        it.error = None;
+                        it.note = None;
+                    }
+                    relinked += 1;
+                } else if it.status == ItemStatus::Queued {
+                    // File genuinely vanished from disk — prune stale queued row cleanly
+                    dead_ids.insert(it.id.clone());
+                }
+            }
+
+            let removed = dead_ids.len();
+            if removed > 0 {
+                guard.items.retain(|it| !dead_ids.contains(&it.id));
+            }
+
+            // 2. Add newly discovered untracked video files
+            let mut added = 0usize;
+            for (idx, (path, rel_dir, meta_len, mtime_ms, cached_probe)) in
+                cached_lookup.into_iter().enumerate()
+            {
+                if claimed_disk[idx] {
+                    continue;
+                }
+                let path_str = path.to_string_lossy().to_string();
+                let key_low = path_str.to_ascii_lowercase();
+                if occupied.contains(&key_low) {
+                    continue;
+                }
+                occupied.insert(key_low);
+
+                let file_name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("video")
+                    .to_string();
+                let id = format!("q_{}", &Uuid::new_v4().simple().to_string()[..10]);
+                let seq = guard.next_seq;
+                guard.next_seq += 1;
+
+                let needs_probe = cached_probe.is_none();
+                guard.items.push(QueueItem {
+                    id: id.clone(),
+                    input_path: path_str,
+                    file_name,
+                    relative_dir: rel_dir,
+                    input_size_bytes: meta_len,
+                    probe: cached_probe,
+                    status: ItemStatus::Queued,
+                    output_path: None,
+                    output_size_bytes: None,
+                    saved_bytes: None,
+                    saved_pct: None,
+                    elapsed_sec: None,
+                    verified: false,
+                    original_deleted: false,
+                    force_encode: false,
+                    added_seq: seq,
+                    finished_seq: 0,
+                    mtime_ms,
+                    note: None,
+                    error: None,
+                });
+                if needs_probe {
+                    to_probe.push((id, path, meta_len, mtime_ms));
+                }
+                added += 1;
+            }
+
+            let changed = added + relinked + removed > 0;
+            let pkt = if changed {
+                let mode = guard.sort_mode;
+                let cfg = guard.settings.config.clone();
+                sort_items_by_mode(&mut guard.items, mode, &cfg);
+                guard.probing_remaining = guard.probing_remaining.saturating_add(to_probe.len());
+                Some(guard.sync_active_to_index(true))
+            } else {
+                None
+            };
+
+            (
+                RescanReport {
+                    added,
+                    relinked,
+                    removed,
+                },
+                guard.probe_generation,
+                pkt,
+            )
+        };
+
+        if let Some(pkt) = save_pkt_opt {
+            let paths_save = self.paths.clone();
+            let _ = tokio::task::spawn_blocking(move || pkt.persist(&paths_save)).await;
+            self.emit_snapshot(app).await;
+            self.wake_workers.notify_waiters();
+        }
+
+        if !to_probe.is_empty() {
+            let inner = self.inner.clone();
+            let paths = self.paths.clone();
+            let probe_cache = self.probe_cache.clone();
+            let bin_lock = self.bin_lock.clone();
+            let app_clone = app.clone();
+            tokio::spawn(async move {
+                run_background_probe(
+                    to_probe,
+                    probe_gen,
+                    inner,
+                    paths,
+                    probe_cache,
+                    bin_lock,
+                    app_clone,
+                )
+                .await;
+            });
+        }
+
+        Ok(report)
     }
 
     pub async fn sort_queue(&self, app: &AppHandle, mode: QueueSortMode) {
@@ -1946,15 +2289,76 @@ async fn process_one_item(
     ffmpeg_bin: &Path,
     ffprobe_bin: &Path,
 ) {
-    let input_path = PathBuf::from(&item.input_path);
+    let mut input_path = PathBuf::from(&item.input_path);
     if !input_path.is_file() {
-        finish_item_error(inner, &item.id, "Source file no longer exists on disk.").await;
-        return;
+        // Attempt zero-false-positive automatic relink if the user renamed the file in-place in Explorer
+        let occupied_lower: std::collections::HashSet<String> = {
+            let g = inner.lock().await;
+            let mut set = std::collections::HashSet::with_capacity(g.items.len() * 2);
+            for other in &g.items {
+                if other.id != item.id {
+                    set.insert(other.input_path.to_ascii_lowercase());
+                }
+                if let Some(ref op) = other.output_path {
+                    set.insert(op.to_ascii_lowercase());
+                }
+            }
+            set
+        };
+        let old_p = input_path.clone();
+        let exp_size = item.input_size_bytes;
+        let exp_mtime = item.mtime_ms;
+        let relinked = tokio::task::spawn_blocking(move || {
+            find_renamed_in_same_dir(&old_p, exp_size, exp_mtime, &occupied_lower)
+        })
+        .await
+        .ok()
+        .flatten();
+
+        if let Some((new_path, new_mtime)) = relinked {
+            let new_str = new_path.to_string_lossy().to_string();
+            let new_name = new_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(&item.file_name)
+                .to_string();
+            {
+                let mut g = inner.lock().await;
+                if let Some(it) = g.items.iter_mut().find(|i| i.id == item.id) {
+                    it.input_path = new_str;
+                    it.file_name = new_name.clone();
+                    it.mtime_ms = new_mtime;
+                }
+                if let Some(ws) = g.workers.get_mut(&worker_id) {
+                    ws.file_name = new_name;
+                }
+            }
+            input_path = new_path;
+            emit_current(inner, app).await;
+        } else {
+            finish_item_error(
+                inner,
+                &item.id,
+                "Source file missing on disk (moved or deleted).",
+            )
+            .await;
+            return;
+        }
     }
 
-    // 1. Authoritative full ffprobe before encoding (upgrades any fast header-only probe)
+    // Detect if the source file was modified/replaced externally since it was probed
+    let disk_meta_changed = std::fs::metadata(&input_path)
+        .map(|m| {
+            let disk_len = m.len();
+            let disk_mtime = file_mtime_ms(&m);
+            disk_len != item.input_size_bytes
+                || (item.mtime_ms > 0 && disk_mtime > 0 && disk_mtime.abs_diff(item.mtime_ms) > 2_000)
+        })
+        .unwrap_or(false);
+
+    // 1. Authoritative full ffprobe before encoding (upgrades any fast header-only probe or changed file)
     let probe = match item.probe.clone() {
-        Some(p) if !p.fast_probe => p,
+        Some(p) if !p.fast_probe && !disk_meta_changed => p,
         _ => {
             let fp = ffprobe_bin.to_path_buf();
             let ip = input_path.clone();

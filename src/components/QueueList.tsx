@@ -5,6 +5,7 @@ import {
   Check,
   CheckCircle2,
   ChevronDown,
+  ChevronRight,
   Clock,
   Film,
   Folder,
@@ -38,6 +39,7 @@ import {
   type QueueSnapshot,
   type QueueSortMode,
   type RowDensity,
+  type SavedQueueSummary,
 } from '../types';
 
 interface QueueListProps {
@@ -60,6 +62,7 @@ interface QueueListProps {
   onSwitchQueue: (id: string) => void;
   onRenameQueue: (id: string, name: string) => void;
   onDeleteQueue: (id: string) => void;
+  onClearCompletedQueues: () => void;
   onRescanFolders: () => void;
 }
 
@@ -415,6 +418,7 @@ export function QueueList({
   onSwitchQueue,
   onRenameQueue,
   onDeleteQueue,
+  onClearCompletedQueues,
   onRescanFolders,
 }: QueueListProps) {
   const queuePop = useAnchoredPopover({ align: 'start' });
@@ -431,6 +435,7 @@ export function QueueList({
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
+  const [completedOpen, setCompletedOpen] = useState(false);
   const [statusAnnouncement, setStatusAnnouncement] = useState('');
   const rafRef = useRef<number | null>(null);
 
@@ -448,8 +453,18 @@ export function QueueList({
     if (!queuePop.open) {
       setRenamingId(null);
       setRenameDraft('');
+      setCompletedOpen(false);
+    } else {
+      const currentIsCompleted = queue.savedQueues.some(
+        (q) =>
+          q.id === queue.activeQueueId &&
+          q.queuedCount === 0 &&
+          q.errorCount === 0 &&
+          q.totalCount > 0,
+      );
+      if (currentIsCompleted) setCompletedOpen(true);
     }
-  }, [queuePop.open]);
+  }, [queuePop.open, queue.activeQueueId, queue.savedQueues]);
 
   const startRename = (id: string, currentName: string) => {
     setRenamingId(id);
@@ -637,14 +652,22 @@ export function QueueList({
                   <span className="pop-session-note">Auto-saved</span>
                 </div>
 
-                <div className="pop-list">
-                  {queue.savedQueues.map((sq) => {
+                {(() => {
+                  const isCompleted = (sq: SavedQueueSummary) =>
+                    sq.queuedCount === 0 && sq.errorCount === 0 && sq.totalCount > 0;
+                  const activeQueues = queue.savedQueues.filter((q) => !isCompleted(q));
+                  const completedQueues = queue.savedQueues.filter(isCompleted);
+
+                  const renderPopRow = (sq: SavedQueueSummary) => {
                     const isCurrent = sq.id === queue.activeQueueId;
                     const sortMeta = SORT_OPTIONS.find((s) => s.id === sq.sortMode);
                     const subParts: string[] = [];
                     if (sq.queuedCount > 0) subParts.push(`${sq.queuedCount.toLocaleString()} left`);
                     if (sq.doneCount > 0) subParts.push(`${sq.doneCount.toLocaleString()} done`);
-                    if (sq.queuedCount === 0 && sq.doneCount > 0) subParts.push('Complete');
+                    if (sq.errorCount > 0) subParts.push(`${sq.errorCount} failed`);
+                    if (sq.queuedCount === 0 && sq.errorCount === 0 && sq.doneCount > 0) {
+                      subParts.push('Complete');
+                    }
                     if (sq.totalSavedBytes > 0) subParts.push(`−${formatBytes(sq.totalSavedBytes)}`);
                     else if (sq.totalInputBytes > 0) subParts.push(formatBytes(sq.totalInputBytes));
                     if (sq.sortMode !== 'default' && sortMeta) subParts.push(sortMeta.shortLabel);
@@ -746,8 +769,51 @@ export function QueueList({
                         </div>
                       </div>
                     );
-                  })}
-                </div>
+                  };
+
+                  return (
+                    <>
+                      {activeQueues.length > 0 && (
+                        <div className="pop-list">{activeQueues.map(renderPopRow)}</div>
+                      )}
+                      {completedQueues.length > 0 && (
+                        <>
+                          {activeQueues.length > 0 && <hr className="pop-sep" aria-hidden="true" />}
+                          <div className="pop-disclosure-row">
+                            <button
+                              type="button"
+                              className="pop-disclosure-btn"
+                              aria-expanded={completedOpen}
+                              onClick={() => setCompletedOpen((v) => !v)}
+                            >
+                              <ChevronRight
+                                size={11}
+                                className={`disclosure-caret ${completedOpen ? 'rot' : ''}`}
+                              />
+                              <span>Completed ({completedQueues.length})</span>
+                            </button>
+                            <button
+                              type="button"
+                              className="pop-clear-link"
+                              onClick={() => {
+                                onClearCompletedQueues();
+                                if (completedQueues.some((q) => q.id === queue.activeQueueId)) {
+                                  queuePop.close();
+                                }
+                              }}
+                              title="Remove all completed queue lists (keeps video files untouched)"
+                            >
+                              Clear
+                            </button>
+                          </div>
+                          {completedOpen && (
+                            <div className="pop-list">{completedQueues.map(renderPopRow)}</div>
+                          )}
+                        </>
+                      )}
+                    </>
+                  );
+                })()}
 
                 <hr className="pop-sep" aria-hidden="true" />
                 <button
@@ -1100,12 +1166,12 @@ export function QueueList({
                       onRescanFolders();
                       viewPop.close();
                     }}
-                    title={`Scan ${queue.activeSourceFolders.join(', ')} for newly added videos`}
+                    title={`Scan ${queue.activeSourceFolders.join(', ')} for new videos, auto-relink renamed/moved files, and prune deleted queued entries`}
                   >
                     <span className="pop-check" aria-hidden="true">
                       <RefreshCw size={12} />
                     </span>
-                    <span className="pop-item-title">Rescan Folder for New Videos</span>
+                    <span className="pop-item-title">Rescan &amp; Sync Folder</span>
                   </button>
                 )}
                 <button

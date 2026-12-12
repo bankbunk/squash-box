@@ -15,7 +15,7 @@ use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
 use crate::engine::EngineHandle;
 use crate::models::{
     AppSettings, BootstrapPayload, FfmpegUpdateInfo, FfmpegUpdateResult, QueueSnapshot,
-    QueueSortMode, UpdateInfo,
+    QueueSortMode, RescanReport, UpdateInfo,
 };
 use crate::paths::AppPaths;
 
@@ -104,10 +104,18 @@ async fn delete_queue(
 }
 
 #[tauri::command]
-async fn rescan_queue_folders(
+async fn clear_completed_queues(
     app: AppHandle,
     engine: State<'_, EngineHandle>,
 ) -> Result<usize, String> {
+    engine.clear_completed_queues(&app).await
+}
+
+#[tauri::command]
+async fn rescan_queue_folders(
+    app: AppHandle,
+    engine: State<'_, EngineHandle>,
+) -> Result<RescanReport, String> {
     engine.rescan_queue_folders(&app).await
 }
 
@@ -331,6 +339,7 @@ pub fn run() {
             switch_queue,
             rename_queue,
             delete_queue,
+            clear_completed_queues,
             rescan_queue_folders,
             sort_queue,
             remove_already_av1,

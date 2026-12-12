@@ -459,13 +459,28 @@ export function App() {
     bridge.deleteQueue(id).catch((e) => pushToast(String(e), 'err'));
   };
 
+  const handleClearCompletedQueues = async () => {
+    try {
+      const removed = await bridge.clearCompletedQueues();
+      if (removed > 0) {
+        pushToast(`Cleared ${removed} completed queue${removed === 1 ? '' : 's'}.`);
+      }
+    } catch (e) {
+      pushToast(String(e), 'err');
+    }
+  };
+
   const handleRescanFolders = async () => {
     try {
-      const added = await bridge.rescanQueueFolders();
+      const rep = await bridge.rescanQueueFolders();
+      const parts: string[] = [];
+      if (rep.added > 0) parts.push(`${rep.added} added`);
+      if (rep.relinked > 0) parts.push(`${rep.relinked} renamed/relinked`);
+      if (rep.removed > 0) parts.push(`${rep.removed} missing removed`);
       pushToast(
-        added > 0
-          ? `Added ${added} new video${added === 1 ? '' : 's'} from source folder.`
-          : 'Folder is up to date — no new videos found.',
+        parts.length > 0
+          ? `Folder synced: ${parts.join(' · ')}.`
+          : 'Folder is up to date — no changes found.',
       );
     } catch (e) {
       pushToast(String(e), 'err');
@@ -724,6 +739,7 @@ export function App() {
           onPlay={handlePlayFile}
           onSwitchQueue={handleSwitchQueue}
           onDeleteQueue={handleDeleteQueue}
+          onClearCompletedQueues={handleClearCompletedQueues}
         />
 
         <QueueList
@@ -746,6 +762,7 @@ export function App() {
           onSwitchQueue={handleSwitchQueue}
           onRenameQueue={handleRenameQueue}
           onDeleteQueue={handleDeleteQueue}
+          onClearCompletedQueues={handleClearCompletedQueues}
           onRescanFolders={handleRescanFolders}
         />
       </main>

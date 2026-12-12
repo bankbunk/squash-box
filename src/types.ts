@@ -173,6 +173,12 @@ export interface ActiveWorkerState {
   targetSummary: string;
 }
 
+export interface RescanReport {
+  added: number;
+  relinked: number;
+  removed: number;
+}
+
 export interface SavedQueueSummary {
   id: string;
   name: string;

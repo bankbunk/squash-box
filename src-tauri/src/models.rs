@@ -369,6 +369,14 @@ pub struct ActiveWorkerState {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct RescanReport {
+    pub added: usize,
+    pub relinked: usize,
+    pub removed: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SavedQueueSummary {
     pub id: String,
     pub name: String,
